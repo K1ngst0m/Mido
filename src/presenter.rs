@@ -197,7 +197,7 @@ pub fn canvas(
         }
     }
     println!("presentation=sdl-upload");
-    Ok((window(false)?.into_canvas(), None))
+    Ok((sdl3::render::create_renderer(window(false)?, None)?, None))
 }
 
 pub fn surface<'a>(
@@ -271,6 +271,7 @@ pub fn target<'a, 't>(
 #[derive(Default)]
 pub struct Startup {
     shared_boot: bool,
+    frame: u64,
 }
 
 impl Startup {
@@ -278,21 +279,124 @@ impl Startup {
         self.shared_boot = shared;
     }
     pub fn frame(&mut self, frame: u64) {
-        self.shared_boot &= frame <= 120;
+        self.frame = frame;
+        self.shared_boot &= frame <= 600;
     }
     pub fn interactive(&mut self) {
         self.shared_boot = false;
     }
 }
 
-pub fn run<T>(mut session: impl FnMut(bool, &mut Startup) -> crate::Result<T>) -> crate::Result<T> {
-    let mut start = Startup::default();
-    match session(true, &mut start) {
-        Err(e) if start.shared_boot && allocation_failed(&e.to_string()) => {
-            log::warn!("Shared Vulkan startup failed ({e}). Retrying with SDL upload.");
-            session(false, &mut Startup::default())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Renderer {
+    Shared,
+    Upload,
+    Software,
+}
+
+impl Renderer {
+    pub fn canvas(
+        self,
+        driver: &str,
+        share: bool,
+        window: impl Fn(bool) -> crate::Result<Window>,
+    ) -> crate::Result<(WindowCanvas, Option<Arc<SharedDevice>>)> {
+        if self == Self::Software {
+            println!("presentation=software");
+            return Ok((
+                sdl3::render::create_renderer(window(false)?, Some(c"software"))?,
+                None,
+            ));
         }
-        result => result,
+        canvas(driver, self == Self::Shared && share, window)
+    }
+}
+
+/// For callers that support independent GPU rendering but no CPU fallback.
+pub fn run<T>(mut session: impl FnMut(bool, &mut Startup) -> crate::Result<T>) -> crate::Result<T> {
+    run_inner(false, |mode, startup| {
+        session(mode == Renderer::Shared, startup)
+    })
+}
+
+/// The caller must disable guest Vulkan as well as SDL Vulkan on Software.
+pub fn run_with_software<T>(
+    session: impl FnMut(Renderer, &mut Startup) -> crate::Result<T>,
+) -> crate::Result<T> {
+    run_inner(true, session)
+}
+
+fn run_inner<T>(
+    software: bool,
+    mut session: impl FnMut(Renderer, &mut Startup) -> crate::Result<T>,
+) -> crate::Result<T> {
+    let mut start = Startup::default();
+    let err = match session(Renderer::Shared, &mut start) {
+        Err(err) if start.shared_boot => err,
+        result => return result,
+    };
+    // A stalled fence can time out well after the first upload. Never reuse
+    // its device. The first session has dropped before we open another window.
+    let message = err.to_string();
+    let mode = if start.frame <= 120 && allocation_failed(&message) {
+        Renderer::Upload
+    } else if software
+        && (message.contains("VK_ERROR_DEVICE_LOST")
+            || message.contains("The logical device has been lost."))
+    {
+        Renderer::Software
+    } else {
+        return Err(err);
+    };
+    log::warn!(
+        "Shared Vulkan startup failed on frame {} ({err}). Retrying with {mode:?}.",
+        start.frame
+    );
+    session(mode, &mut Startup::default())
+}
+
+#[test]
+fn lost_device_is_discarded_once_only_during_unattended_startup() {
+    use Renderer::*;
+    for (frame, shared, interactive, message, expected) in [
+        (
+            1,
+            true,
+            false,
+            "SDL error: vkQueueSubmit(): VK_ERROR_DEVICE_LOST",
+            vec![Shared, Software],
+        ),
+        (
+            600,
+            true,
+            false,
+            "could not ask the GPU, The logical device has been lost. See ...",
+            vec![Shared, Software],
+        ),
+        (601, true, false, "VK_ERROR_DEVICE_LOST", vec![Shared]),
+        (2, true, true, "VK_ERROR_DEVICE_LOST", vec![Shared]),
+        (2, false, false, "VK_ERROR_DEVICE_LOST", vec![Shared]),
+        (2, true, false, "VK_ERROR_OUT_OF_HOST_MEMORY", vec![Shared]),
+        (
+            120,
+            true,
+            false,
+            "SDL error: vkAllocateMemory(): VK_ERROR_OUT_OF_DEVICE_MEMORY",
+            vec![Shared, Upload],
+        ),
+    ] {
+        let mut attempts = vec![];
+        let result: crate::Result<()> = run_with_software(|mode, start| {
+            attempts.push(mode);
+            start.opened(shared);
+            if interactive {
+                start.interactive();
+            }
+            start.frame(frame);
+            Err(message.into())
+        });
+        assert_eq!(result.unwrap_err().to_string(), message);
+        assert_eq!(attempts, expected);
     }
 }
 
@@ -319,8 +423,7 @@ fn retry_is_limited_to_one_noninteractive_shared_boot() {
     }
 }
 
-// Only SDL's device allocation failure is recoverable here. Device loss,
-// host memory exhaustion and errors from the guest GPU must propagate.
+// Upload bypasses the shared SDL allocation but still needs a healthy GPU.
 fn allocation_failed(error: &str) -> bool {
     error.contains("vkAllocateMemory(): VK_ERROR_OUT_OF_DEVICE_MEMORY")
 }
