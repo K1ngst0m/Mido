@@ -1,0 +1,36 @@
+name: Compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [Mido, Dagda, Masakado]
+    steps:
+      - if: matrix.project != 'Mido'
+        uses: actions/checkout@v4
+        with:
+          repository: K1ngst0m/${{ matrix.project }}
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: engine
+          persist-credentials: false
+      - name: Test candidate
+        run: |
+          if [[ '${{ matrix.project }}' == 'Mido' ]]; then
+            cd engine
+            ./scripts/test.sh
+          else
+            ./engine/scripts/test.sh
+          fi
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
