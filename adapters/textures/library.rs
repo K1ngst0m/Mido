@@ -68,6 +68,18 @@ pub struct Entry {
     pub enabled: bool,
 }
 impl Entry {
+    // The two observed Drive halves each contain seven different font
+    // sheets. Match the distribution, never the font count by itself.
+    pub(crate) fn incomplete_hd(&self) -> bool {
+        use Category::*;
+        let counts = [Demons, Portraits, Backgrounds, Models, Fonts, Interface]
+            .map(|k| self.counts.get(&k).copied().unwrap_or(0));
+        self.counts.len() == 6
+            && matches!(
+                counts,
+                [302, 201, 131, 4, 7, 112] | [297, 208, 126, 4, 7, 115]
+            )
+    }
     pub fn recommended(&mut self) {
         use Category::*;
         self.disabled.clear();

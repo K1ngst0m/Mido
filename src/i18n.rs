@@ -394,6 +394,7 @@ catalog! {
     PACK_COUNT => "Selected", "選択中", "已选";
     PACK_INDEXED => "Indexed", "登録済み", "已索引";
     PACK_LOADED => "Loaded", "読込済み", "已加载";
+    PACK_PARTS => "Incomplete pack. Put all ZIPs in one folder and update.", "全ての ZIP を同じフォルダーに入れて更新してください。", "请将全部 ZIP 放在同一文件夹中，再更新贴图包。";
     PACK_PICK => "Select a ZIP or folder, or drop it on the window.", "ZIP かフォルダーを選択するか、画面にドロップしてください。", "选择 ZIP 或文件夹，也可直接拖入窗口。";
     PACK_HELP => "One pack can be active at a time.", "有効にできるパックは一つです。", "一次可启用一个贴图包。";
     PACK_PREWARM_HELP => "Wait for each new texture before showing it.", "最初の表示前に各テクスチャの読み込みを待ちます。", "首次显示时等待贴图加载完成，避免短暂显示原图。";

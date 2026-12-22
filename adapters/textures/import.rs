@@ -16,47 +16,82 @@ pub struct Staged {
 
 // Google Drive exports large folders as multiple complete ZIPs, not the
 // split byte streams of a spanned ZIP. Only group the timestamped series.
-fn parts(path: &Path) -> Result<Vec<PathBuf>> {
-    let stem = path
-        .file_stem()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let single = || Ok(vec![path.to_owned()]);
-    let Some((prefix, num)) = stem.rsplit_once('-') else {
-        return single();
+const MISSING: &str =
+    "Missing texture pack parts. Keep all numbered ZIPs in one folder and select one.";
+
+// Accept only Name-YYYYMMDDTHHMMSSZ-N-001. Different exports, media
+// (ZIP vs folder) and unrelated siblings must never be mixed.
+fn series(stem: &str) -> Option<(&str, &str, usize)> {
+    let (prefix, num) = stem.rsplit_once('-')?;
+    let (dated, group) = prefix.rsplit_once('-')?;
+    let (name, stamp) = dated.rsplit_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    (stamp.len() == 16
+        && stamp.bytes().enumerate().all(|(i, c)| match i {
+            8 => c == b'T',
+            15 => c == b'Z',
+            _ => c.is_ascii_digit(),
+        })
+        && !name.is_empty()
+        && digits(group)
+        && num.len() == 3
+        && digits(num))
+    .then(|| (name, prefix, num.parse().unwrap()))
+}
+
+fn parts(path: &Path, folder: bool) -> Result<Vec<PathBuf>> {
+    let stem = |p: &Path| {
+        if folder {
+            p.file_name()
+        } else if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip")) {
+            p.file_stem()
+        } else {
+            None
+        }
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned()
     };
-    let Some((_, stamp)) = prefix.strip_suffix("-1").and_then(|s| s.rsplit_once('-')) else {
-        return single();
-    };
-    if stamp.len() != 16
-        || !stamp.ends_with('Z')
-        || stamp.as_bytes()[8] != b'T'
-        || num.len() != 3
-        || !num.bytes().all(|c| c.is_ascii_digit())
+    // Archive tools often extract to Name-...-001/Name/. If the player
+    // selects Name, stay inside that same subfolder in every sibling.
+    let leaf = stem(path);
+    let parent = path.parent().ok_or(MISSING)?;
+    let outer = stem(parent);
+    let (root, prefix, nested) = if let Some((_, prefix, _)) = series(&leaf) {
+        (path, prefix, false)
+    } else if let Some((_, prefix, _)) =
+        series(&outer).filter(|(name, _, _)| folder && *name == leaf)
     {
-        return single();
-    }
-    let mut series = BTreeMap::new();
-    let prefix = format!("{prefix}-");
-    for file in fs::read_dir(path.parent().unwrap())? {
-        let p = file?.path();
-        if !p.extension().is_some_and(|s| s.eq_ignore_ascii_case("zip")) {
+        (parent, prefix, true)
+    } else {
+        return Ok(vec![path.to_owned()]);
+    };
+    let mut found = BTreeMap::new();
+    for file in fs::read_dir(root.parent().ok_or(MISSING)?)? {
+        let file = file?;
+        let mut p = file.path();
+        let name = stem(&p);
+        let Some((_, _, n)) = series(&name).filter(|(_, s, _)| *s == prefix) else {
+            continue;
+        };
+        let ty = file.file_type()?;
+        if !(if folder { ty.is_dir() } else { ty.is_file() }) {
             continue;
         }
-        if let Some(n) = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix(&prefix))
-            .filter(|s| s.len() == 3)
-            .and_then(|s| s.parse::<usize>().ok())
-        {
-            series.insert(n, p);
+        if nested {
+            p.push(&leaf);
+            if !fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                return Err(MISSING.into());
+            }
+        }
+        if found.insert(n, p).is_some() {
+            return Err("Duplicate texture pack part".into());
         }
     }
-    if series.is_empty() || series.keys().copied().ne(1..=series.len()) {
-        return Err("Missing a numbered ZIP. Keep all parts in the same folder.".into());
+    if found.is_empty() || found.keys().copied().ne(1..=found.len()) {
+        return Err(MISSING.into());
     }
-    Ok(series.into_values().collect())
+    Ok(found.into_values().collect())
 }
 
 fn validate_title(part: &str) -> Result<()> {
@@ -263,7 +298,6 @@ pub fn stage(
                 validate_title(parent)?;
             }
         }
-        copy.folder(&source, &source, 0)?;
     } else {
         if !source.is_file()
             || !source
@@ -272,8 +306,16 @@ pub fn stage(
         {
             return Err("Choose a texture ZIP or folder".into());
         }
-        for p in parts(&source)? {
-            copy.archive(&p)?
+    }
+    let sources = parts(&source, folder)?;
+    for p in &sources {
+        if folder {
+            if managed.starts_with(p) || p.starts_with(&managed) {
+                return Err("Select a pack outside the managed texture directory.".into());
+            }
+            copy.folder(p, p, 0)?;
+        } else {
+            copy.archive(p)?;
         }
     }
     let mut counts = BTreeMap::new();
@@ -301,7 +343,7 @@ pub fn stage(
     let digest = format!("{:x}", hash.finalize());
     let name = first
         .filter(|n| {
-            same && !folder
+            same && (!folder || series(&fallback).is_some())
                 && temp.path().join(n).is_dir()
                 && !n.eq_ignore_ascii_case("textures")
                 && !n.eq_ignore_ascii_case("load")
@@ -328,6 +370,9 @@ pub fn stage(
         disabled: BTreeSet::new(),
         prewarm: false,
     };
+    if entry.incomplete_hd() {
+        return Err(MISSING.into());
+    }
     entry.recommended();
     fs::write(temp.path().join(".dagda"), &entry.digest)?;
     Ok(Staged { temp, entry })

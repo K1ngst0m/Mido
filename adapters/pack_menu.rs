@@ -77,6 +77,7 @@ impl Manager {
             Library if self.draft.packs.is_empty() => t::PACK_PICK,
             Library => t::PACK_HELP,
             Source => t::PACK_PICK,
+            Detail | Categories if self.draft.packs[self.index].incomplete_hd() => t::PACK_PARTS,
             Detail if row == 2 => t::PACK_PREWARM_HELP,
             Detail => t::PACK_HELP,
             Apply | Remove => t::RESTARTING_DISCARDS_UNSAVED_PROGRESS,
@@ -287,6 +288,8 @@ impl Menu {
                 log::warn!("Texture import: {e}");
                 self.notice = if e.starts_with("No compatible") {
                     t::PACK_NO_FILES.into()
+                } else if e.starts_with("Missing texture pack parts") {
+                    t::PACK_PARTS.into()
                 } else if e.contains("different game ID") {
                     t::PACK_BAD_ID.into()
                 } else {

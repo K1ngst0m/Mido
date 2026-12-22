@@ -234,3 +234,58 @@ fn iv_hd_categories_ignore_the_optional_haze_override() -> Result<()> {
     assert_eq!(pack.open_with(&data, Some(&rules)).unwrap().counts().0, 3);
     Ok(())
 }
+
+#[test]
+fn extracted_drive_parts_stay_in_the_selected_series() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().join("profile");
+    let part = |group, n| {
+        tmp.path()
+            .join(format!("Test.Art-20261213T072713Z-{group}-{n:03}"))
+    };
+    for (dir, name) in [(part(2, 1), DEMON), (part(2, 2), FONT), (part(1, 1), FONT)] {
+        let dest = dir.join("Test.Art").join(name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(dest, png())?;
+    }
+    zip(
+        &part(2, 1).with_file_name("Test.Art-20261213T072713Z-2-001.zip"),
+        &[("bad.png", b"invalid")],
+    )?;
+    for selected in [part(2, 1), part(2, 2).join("Test.Art")] {
+        install_pack(&data, &selected)?;
+        let packs = Library::read(&data)?.packs;
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].name, "Test.Art");
+        assert_eq!(packs[0].selected(), 2);
+        assert_eq!(packs[0].counts[&Category::Fonts], 1);
+    }
+    let before = Library::read(&data)?;
+    fs::rename(part(2, 2), part(2, 3))?;
+    assert!(install_pack(&data, &part(2, 1)).is_err());
+    assert!(Library::read(&data)? == before);
+    Ok(())
+}
+
+#[test]
+fn distinguish_both_incomplete_hd_exports_from_custom_fonts() -> Result<()> {
+    use Category::*;
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("SMTIVAHD.zip");
+    zip(&source, &[(FONT, &png())])?;
+    let mut pack = stage(&tmp.path().join("data"), &source, |_| true)?.entry;
+    pack.counts.insert(Fonts, 7);
+    assert!(!pack.incomplete_hd());
+    for (counts, incomplete) in [
+        ([302, 201, 131, 4, 7, 112], true),
+        ([297, 208, 126, 4, 7, 115], true),
+        ([599, 409, 257, 8, 14, 227], false),
+    ] {
+        pack.counts = [Demons, Portraits, Backgrounds, Models, Fonts, Interface]
+            .into_iter()
+            .zip(counts)
+            .collect();
+        assert_eq!(pack.incomplete_hd(), incomplete);
+    }
+    Ok(())
+}
