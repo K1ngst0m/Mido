@@ -6,6 +6,7 @@ pub mod code;
 pub mod language;
 pub mod message;
 pub mod model;
+pub mod prewarm;
 pub mod transaction;
 
 use crate::Result;

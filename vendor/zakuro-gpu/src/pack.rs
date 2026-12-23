@@ -47,6 +47,7 @@ pub struct Pack {
     hashing: Hashing,
     materials: HashMap<u64, Arc<Material>>,
     history: Option<History>,
+    ui: Mutex<UiCache>,
 }
 
 // Only texture IDs cross a session boundary. Reopening the current pack
@@ -82,7 +83,9 @@ enum State {
     OnDisk,
     /// being read, and if it's still wanted once it has been
     Reading { wanted: bool },
-    Read(Arc<Picture>),
+    Read { image: Arc<Picture>, kept: u32 },
+    /// A later upload may borrow a HUD decode while that sheet is still in use.
+    Recent { image: std::sync::Weak<Picture>, kept: u32 },
     Ahead { image: Arc<Picture>, kept: u32, _reservation: Reservation },
     /// unreadable, or bigger than the GPU takes, which was said once
     Broken,
@@ -107,10 +110,65 @@ pub struct Level {
 /// the largest picture read, as big as any pack's
 const MAX_SIZE: u32 = 8192;
 
+/// Repeated scene transitions can alternate two maps or sheets. Keep
+/// decoded levels, not GPU allocations, and never share them across mounts.
+#[derive(Default)]
+struct UiCache {
+    entries: std::collections::VecDeque<(u64, u32, Arc<Picture>)>,
+    bytes: usize,
+}
+
+impl UiCache {
+    fn get(&mut self, id: u64, kept: u32) -> Option<Arc<Picture>> {
+        let i = self.entries.iter().position(|(hash, size, _)| (*hash, *size) == (id, kept))?;
+        let entry = self.entries.remove(i)?;
+        let image = entry.2.clone();
+        self.entries.push_back(entry);
+        Some(image)
+    }
+
+    fn insert(&mut self, id: u64, kept: u32, image: &Arc<Picture>) {
+        const LIMIT: usize = 64 << 20;
+        let size = image.texels.capacity();
+        if size > LIMIT {
+            return;
+        }
+        while self.bytes + size > LIMIT || self.entries.len() >= 32 {
+            let (_, _, old) = self.entries.pop_front().unwrap();
+            self.bytes -= old.texels.capacity();
+        }
+        self.entries.push_back((id, kept, image.clone()));
+        self.bytes += size;
+    }
+}
+
+impl Picture {
+    /// A preloaded GPU texture includes the same smaller levels a HUD
+    /// decoder would build. Only keep the requested suffix in the cache.
+    fn limited(self: Arc<Self>, kept: u32) -> Option<Arc<Self>> {
+        if self.width.max(self.height) <= kept {
+            return Some(self);
+        }
+        let level = self.levels.iter().position(|m| m.width.max(m.height) <= kept)?;
+        let top = self.levels[level];
+        let mut levels = self.levels[level..].to_vec();
+        for mip in &mut levels {
+            mip.offset -= top.offset;
+        }
+        Some(Arc::new(Self {
+            width: top.width,
+            height: top.height,
+            texels: self.texels[top.offset..].to_vec(),
+            levels,
+        }))
+    }
+}
+
 impl Pack {
     /// Give a small, independent overlay priority over base artwork.
     /// Each material retains the orientation specified by its own pack.
     pub fn overlay(&mut self, other: Pack) {
+        self.ui = Mutex::default();
         self.materials.extend(other.materials);
         self.hashing = other.hashing;
     }
@@ -187,7 +245,38 @@ impl Pack {
             materials.len(),
             if duplicates > 0 { format!(", {duplicates} files left out for another of the same hash") } else { String::new() }
         );
-        Some(Pack { hashing: config.hashing, materials, history: None })
+        Some(Pack { hashing: config.hashing, materials, history: None, ui: Mutex::default() })
+    }
+
+    /// The UI consumes decoded RGBA, sometimes before the same sheet reaches
+    /// the guest GPU. Keep asynchronous packs asynchronous on a first miss.
+    pub fn ui_picture(&self, material: &Arc<Material>, kept: u32) -> Option<Arc<Picture>> {
+        if kept == 0 || !Arc::ptr_eq(material, self.materials.get(&material.hash)?) {
+            return None;
+        }
+        if let Some(image) = self.ui.lock().unwrap_or_else(|e| e.into_inner()).get(material.hash, kept) {
+            return Some(image);
+        }
+        let prepared = {
+            let state = material.state.lock().unwrap_or_else(|e| e.into_inner());
+            match &*state {
+                State::Ahead { image, kept: size, .. } if *size >= kept => {
+                    material.decoded.store(true, Ordering::Relaxed);
+                    Some(image.clone())
+                }
+                _ => None,
+            }
+        };
+        let decoded = prepared.or_else(|| material.picture(kept))?;
+        let image = decoded.clone().limited(kept)?;
+        {
+            let mut state = material.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*state, State::Read { image: p, .. } | State::Ahead { image: p, .. } if Arc::ptr_eq(p, &decoded)) {
+                *state = State::Recent { image: Arc::downgrade(&image), kept };
+            }
+        }
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).insert(material.hash, kept, &image);
+        Some(image)
     }
 
     /// Decode likely first uses on one worker during AOT startup. The
@@ -196,7 +285,7 @@ impl Pack {
         if !self.materials.values().any(|m| m.prewarm) {
             return;
         }
-        let jobs = ids.iter().take(512).filter_map(|k| self.materials.get(k)).map(Arc::downgrade).collect();
+        let jobs = ids.iter().take(512).filter_map(|k| self.materials.get(k)).filter(|m| m.prewarm).map(Arc::downgrade).collect();
         let plan = Arc::new(Mutex::new(Plan { jobs, kept, ..Default::default() }));
         self.history = Some(History { plan: plan.clone(), seen: Mutex::default(), save: Box::new(save) });
         Plan::resume(&plan, 128 << 20);
@@ -240,7 +329,7 @@ impl Pack {
         let mut priority = Vec::new();
         let mut pinned = 0;
         for (i, id) in ids.iter().take(16).enumerate() {
-            if let Some(m) = self.materials.get(id).filter(|m| !m.decoded.load(Ordering::Relaxed)) {
+            if let Some(m) = self.materials.get(id).filter(|m| m.prewarm && !m.decoded.load(Ordering::Relaxed)) {
                 let weak = Arc::downgrade(m);
                 if !priority.iter().any(|other| weak.ptr_eq(other)) {
                     if matches!(hints, Hints::Party(n) if i < n) {
@@ -533,11 +622,35 @@ impl Material {
     /// one wider or taller than kept gets halved down to it, the GPU draws no finer
     pub fn picture(self: &Arc<Self>, kept: u32) -> Option<Arc<Picture>> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if matches!(&*state, State::Ahead { kept: size, .. } if *size != kept) {
+        if let State::Recent { image, kept: size } = &mut *state {
+            // A smaller client must not consume an oversized surface, and
+            // the GPU must never promote a downsampled HUD level to full size.
+            if let Some(p) = image.upgrade() {
+                if kept == *size || (kept > *size && self.estimate(kept) == Some(p.texels.len())) {
+                    *size = kept;
+                    return Some(p);
+                }
+                if kept < *size {
+                    return p.limited(kept);
+                }
+            }
             *state = State::OnDisk;
         }
+        if let State::Read { image, kept: size } | State::Ahead { image, kept: size, .. } = &mut *state {
+            if *size > kept {
+                self.decoded.store(true, Ordering::Relaxed);
+                return image.clone().limited(kept);
+            }
+            if *size < kept {
+                if self.estimate(kept) == Some(image.texels.len()) {
+                    *size = kept;
+                } else {
+                    *state = State::OnDisk;
+                }
+            }
+        }
         match &mut *state {
-            State::Read(picture) => Some(picture.clone()),
+            State::Read { image, .. } => Some(image.clone()),
             State::Ahead { image, .. } => {
                 if !self.decoded.swap(true, Ordering::Relaxed) {
                     log::debug!("preloaded replacement {:016X} before first draw", self.hash);
@@ -551,7 +664,7 @@ impl Material {
                 drop(state);
                 self.read(kept);
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let State::Read(picture) = &*state {
+                if let State::Read { image: picture, .. } = &*state {
                     log::debug!("prepared replacement {:016X} before first draw", self.hash);
                     Some(picture.clone())
                 } else {
@@ -573,7 +686,7 @@ impl Material {
                 *wanted = true;
                 None
             }
-            State::Broken => None,
+            State::Recent { .. } | State::Broken => None,
         }
     }
 
@@ -588,7 +701,7 @@ impl Material {
             }
             (State::Reading { wanted: true }, Ok(picture)) => {
                 self.decoded.store(true, Ordering::Relaxed);
-                State::Read(Arc::new(picture))
+                State::Read { image: Arc::new(picture), kept }
             }
             // let go of while it was read
             _ => State::OnDisk,
@@ -600,9 +713,9 @@ impl Material {
     pub fn release(&self) {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         match &mut *state {
-            State::Read(_) | State::Ahead { .. } => *state = State::OnDisk,
+            State::Read { .. } | State::Ahead { .. } => *state = State::OnDisk,
             State::Reading { wanted } => *wanted = false,
-            State::OnDisk | State::Broken => {}
+            State::OnDisk | State::Broken | State::Recent { .. } => {}
         }
     }
 
@@ -1034,7 +1147,7 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
     let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
     // the size first, b4 memory for the picture gets taken
     let (width, height) = (reader.info().width, reader.info().height);
-    if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
+    if kept == 0 || width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE {
         return Err(format!("it is {width}x{height}"));
     }
     let size = reader.output_buffer_size().ok_or("it is too big")?;
@@ -1341,6 +1454,76 @@ mod tests {
         assert!(!config.mapped.contains_key("e.png"));
         assert!(Config::parse("{\"options\": {\"flip_png_files\": false}}").is_ok_and(|config| config.hashing == Hashing::Bytes && !config.upright));
         assert!(Config::parse("{ nope").is_err());
+    }
+
+    #[test]
+    fn ui_cache_is_bounded_and_never_crosses_mounts_or_upsamples() {
+        let root = std::env::temp_dir().join(format!("zakuro-pack-ui-{}", std::process::id()));
+        let path = root.join("tex1_8x8_AA_0.png");
+        let delta = root.join("overlay");
+        std::fs::create_dir_all(&root).unwrap();
+        let pixels: Vec<u8> = (0..256).map(|n| n as u8).collect();
+        write_png(&path, 8, 8, &pixels);
+        let rules = Rules { exclude: vec![], prewarm: true };
+        let mut pack = Pack::open_with(&root, &rules).unwrap();
+        let material = pack.materials[&0xaa].clone();
+        let small = pack.ui_picture(&material, 4).unwrap();
+        let reference = read_png(&path, material.flipped, 4).unwrap();
+        assert_eq!(small.texels, reference.texels);
+        assert!(Arc::ptr_eq(&small, &pack.ui_picture(&material, 4).unwrap()));
+        assert!(Arc::ptr_eq(&small, &material.picture(4).unwrap()));
+        // A new GPU upload must decode all 8x8, not the limited CPU image.
+        let full = material.picture(8).unwrap();
+        assert_eq!(full.width, 8);
+        assert_eq!(full.clone().limited(4).unwrap().texels, small.texels);
+        material.release();
+        let large = pack.ui_picture(&material, 8).unwrap();
+        assert!(Arc::ptr_eq(&large, &material.picture(16).unwrap()));
+        assert_eq!(large.texels, full.texels);
+        assert_eq!(pack.counts(), (1,1));
+
+        std::fs::create_dir_all(&delta).unwrap();
+        write_png(&delta.join(path.file_name().unwrap()), 8, 8, &[7; 256]);
+        let replacement = Pack::open_with(&delta, &rules).unwrap();
+        assert!(replacement.ui_picture(&material, 8).is_none());
+        pack.overlay(replacement);
+        assert!(pack.ui_picture(&material, 8).is_none());
+        let image = pack.ui_picture(&pack.materials[&0xaa], 8).unwrap();
+        assert_eq!(&image.texels[..256], &[7; 256]);
+        let mut cache = UiCache::default();
+        for i in 0..34 {
+            cache.insert(i, 8, &image);
+        }
+        assert_eq!(cache.entries.len(), 32);
+        assert!(cache.get(1, 8).is_none());
+        assert!(cache.get(2, 8).is_some());
+        assert_eq!(cache.bytes, image.texels.capacity()*32);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ui_reuses_prepared_levels_even_when_the_file_is_gone() {
+        let root = std::env::temp_dir().join(format!("zakuro-pack-ui-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("tex1_8x8_AA_0.png");
+        write_png(&path, 8, 8, &[29; 256]);
+        let mut pack = Pack::open_with(&root, &Rules { exclude: vec![], prewarm: true }).unwrap();
+        pack.anticipate(&[], 8, |_| {});
+        let material = &pack.materials[&0xaa];
+        let plan = Arc::new(Mutex::new(Plan {
+            jobs: [Arc::downgrade(material)].into(), kept: 8, remaining: 65536,
+            running: true, ..Default::default()
+        }));
+        Plan::run(plan);
+        assert!(matches!(*material.state.lock().unwrap(), State::Ahead { .. }));
+        std::fs::remove_dir_all(root).unwrap();
+        let image = pack.ui_picture(material, 4).unwrap();
+        assert_eq!((image.width, image.height), (4, 4));
+        assert_eq!(image.levels[0].offset, 0);
+        assert_eq!(image.levels[1].offset, 64);
+        assert_eq!(image.texels.len(), 84);
+        assert!(Arc::ptr_eq(&image, &material.picture(4).unwrap()));
+        assert_eq!(pack.counts(), (1, 1));
     }
 
     fn write_png(path: &Path, width: u32, height: u32, texels: &[u8]) {
@@ -1719,7 +1902,7 @@ mod tests {
             |hash| Arc::new(Material { decoded: AtomicBool::new(false), prewarm: false, hash, path: PathBuf::new(), flipped: false, state: Mutex::new(State::OnDisk) });
         for hashing in [Hashing::Bytes, Hashing::Rows] {
             for named in [bytes, laid_out] {
-                let pack = Pack { hashing, history: None, materials: HashMap::from([(named, material(named))]) };
+                let pack = Pack { hashing, history: None, ui: Mutex::default(), materials: HashMap::from([(named, material(named))]) };
                 assert_eq!(pack.find(&data, format, 8, 8, &mut rows).map(|found| found.hash), Some(named));
             }
         }
@@ -1737,7 +1920,7 @@ mod tests {
         assert!(matches!(*material.state.lock().unwrap(), State::OnDisk));
         *material.state.lock().unwrap() = State::Reading { wanted: true };
         material.read(4096);
-        assert!(matches!(*material.state.lock().unwrap(), State::Read(_)));
+        assert!(matches!(*material.state.lock().unwrap(), State::Read { .. }));
         material.refuse();
         material.read(4096);
         assert!(matches!(*material.state.lock().unwrap(), State::Broken));
