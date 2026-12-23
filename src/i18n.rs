@@ -434,6 +434,7 @@ catalog! {
     PACK_ACTIVE => "Enabled", "有効", "启用";
     PACK_PREWARM => "Load on first draw", "初回描画時に読み込む", "首次显示前加载";
     PACK_PROGRESS => "Reading textures", "読み込み中", "正在读取贴图";
+    PACK_ENTRIES => "Entries scanned", "確認した項目", "已检查项目";
     PACK_COUNT => "Selected", "選択中", "已选";
     PACK_INDEXED => "Indexed", "登録済み", "已索引";
     PACK_LOADED => "Loaded", "読込済み", "已加载";

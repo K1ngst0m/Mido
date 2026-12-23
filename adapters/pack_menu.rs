@@ -39,6 +39,7 @@ pub struct Manager {
 }
 
 struct Job {
+    name: String,
     progress: Arc<AtomicUsize>,
     handle: thread::JoinHandle<std::result::Result<Staged, String>>,
 }
@@ -50,8 +51,10 @@ impl Drop for Manager {
 impl Manager {
     fn cancel(&mut self) {
         if let Some(job) = self.job.take() {
+            // A read on removable or network storage may still be blocked.
+            // Only poll_textures can accept the result. The detached worker
+            // owns a leased staging directory and drops it on completion.
             job.progress.store(usize::MAX, Ordering::Relaxed);
-            let _ = job.handle.join();
         }
     }
     fn reset(&mut self) {
@@ -132,6 +135,13 @@ impl Manager {
         }
     }
     pub fn summary(&self, screen: Screen) -> Option<(String, String)> {
+        if screen == Screen::Reading {
+            let job = self.job.as_ref()?;
+            return Some((
+                job.name.clone(),
+                format!("{}  {}", t::PACK_ENTRIES, self.count),
+            ));
+        }
         if !matches!(
             screen,
             Screen::Detail | Screen::Apply | Screen::Remove | Screen::Categories
@@ -212,7 +222,7 @@ impl Manager {
             }
             Source => vec![row(t::PACK_ZIP), row(t::PACK_FOLDER), row(t::MOD_BROWSE)],
             Files => self.browser.rows(),
-            Reading => vec![(t::CANCEL.into(), self.count.to_string())],
+            Reading => vec![row(t::CANCEL)],
             Detail => {
                 let pack = &self.draft.packs[self.index];
                 let mut v = vec![
@@ -380,6 +390,11 @@ impl Menu {
         }
         let data = self.data.clone();
         let progress = Arc::new(AtomicUsize::new(0));
+        let name = source
+            .file_name()
+            .unwrap_or_else(|| source.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         let signal = Arc::clone(&progress);
         let handle = thread::spawn(move || {
             textures::stage(&data, &source, |n| {
@@ -389,7 +404,11 @@ impl Menu {
         });
         self.notice.clear();
         self.textures.count = 0;
-        self.textures.job = Some(Job { progress, handle });
+        self.textures.job = Some(Job {
+            name,
+            progress,
+            handle,
+        });
         self.texture_page(Screen::Reading, 0);
     }
     pub fn poll_textures(&mut self) {
@@ -604,5 +623,47 @@ impl Menu {
             _ => (),
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod import_progress_tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_does_not_wait_for_the_storage_device() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (done, result) = std::sync::mpsc::channel();
+        let progress = Arc::new(AtomicUsize::new(12));
+        let signal = progress.clone();
+        let handle = thread::spawn(move || {
+            let released = blocked
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
+            done.send(released && signal.load(Ordering::Relaxed) == usize::MAX)
+                .unwrap();
+            Err("Cancelled".into())
+        });
+        let mut manager = Manager::default();
+        manager.job = Some(Job {
+            name: "test.zip".into(),
+            progress,
+            handle,
+        });
+        manager.count = 12;
+        assert_eq!(
+            manager.summary(Screen::Reading),
+            Some(("test.zip".into(), format!("{}  12", t::PACK_ENTRIES)))
+        );
+        assert_eq!(
+            manager.rows(Screen::Reading),
+            vec![(t::CANCEL.into(), String::new())]
+        );
+        manager.cancel();
+        assert!(manager.job.is_none());
+        release.send(()).unwrap();
+        assert!(result
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap());
     }
 }
