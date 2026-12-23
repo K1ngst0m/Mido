@@ -24,6 +24,8 @@ pub struct Browser {
     roots: Vec<Entry>,
     offset: usize,
     textures: bool,
+    mods: PathBuf,
+    extra: &'static [&'static str],
 }
 
 pub enum Pick {
@@ -41,11 +43,13 @@ impl Browser {
         let mut browser = Self {
             textures,
             home: home.clone(),
+            mods: data.join("mods"),
             ..Self::default()
         };
         let mut roots = vec![
             home.join("Downloads"),
             data.join("mods/inbox"),
+            browser.mods.clone(),
             home,
             PathBuf::from("/run/media"),
         ];
@@ -65,6 +69,11 @@ impl Browser {
             }
         }
         Ok(browser)
+    }
+
+    pub fn with_extensions(mut self, extensions: &'static [&'static str]) -> Self {
+        self.extra = extensions;
+        self
     }
 
     fn read(&mut self, dir: &Path) -> Result<()> {
@@ -88,7 +97,7 @@ impl Browser {
             } else if kind.is_file()
                 && path.extension().is_some_and(|ext| {
                     ext.eq_ignore_ascii_case("zip")
-                        || (!self.textures && ext.eq_ignore_ascii_case("7z"))
+                        || self.extra.iter().any(|s| ext.eq_ignore_ascii_case(s))
                 })
             {
                 items.push(Entry {
@@ -126,7 +135,11 @@ impl Browser {
         }
         for e in self.entries.iter().skip(self.offset).take(PAGE) {
             let label = if self.here.as_os_str().is_empty() {
-                if e.path == self.home {
+                if e.path == self.mods {
+                    t::MOD_PROFILE_FOLDER.to_owned()
+                } else if e.path == self.mods.join("inbox") {
+                    format!("{}/inbox", t::MOD_PROFILE_FOLDER)
+                } else if e.path == self.home {
                     "~".into()
                 } else if let Ok(relative) = e.path.strip_prefix(&self.home) {
                     Path::new("~").join(relative).to_string_lossy().into_owned()
@@ -237,6 +250,9 @@ mod tests {
         fs::create_dir(root.path().join("sub"))?;
         let mut b = Browser::default();
         b.read(root.path())?;
+        assert_eq!(b.entries.len(), 11);
+        b = b.with_extensions(&["7z"]);
+        b.read(root.path())?;
         assert_eq!(b.entries.len(), 12);
         assert!(matches!(b.select(PAGE)?, Pick::Stay(0)));
         assert!(matches!(b.select(2)?,Pick::Open(p) if p.ends_with("demo 9.ZIP")));
@@ -245,6 +261,7 @@ mod tests {
         assert!(matches!(b.select(5)?, Pick::Stay(0)));
         assert_eq!(b.rows()[0].0, "demo 0.ZIP");
         b.textures = true;
+        b.extra = &[];
         b.read(root.path())?;
         assert_eq!(b.entries.len(), 11);
         assert!(matches!(b.select(0)?,Pick::Open(p) if p==root.path()));

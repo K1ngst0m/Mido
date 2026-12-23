@@ -2,6 +2,16 @@
 // state machine owns the ordered set of edits until an explicit restart.
 use crate::i18n as label;
 use mido::mods::browser::{Browser, Pick};
+use std::sync::{mpsc, Arc, Mutex};
+
+enum Inspected {
+    Package(Manifest, Source),
+    Other(PathBuf),
+    Extra(Extra),
+}
+
+type ReadResult = std::result::Result<Inspected, String>;
+type Reader = Arc<Mutex<mpsc::Receiver<ReadResult>>>;
 
 #[derive(Clone)]
 enum Source {
@@ -38,6 +48,7 @@ enum Panel {
     List,
     Manage,
     Files(Browser),
+    Reading(Reader),
     Included,
     Remove(usize),
     Review(Edit),
@@ -49,6 +60,7 @@ pub enum PackageAction {
     Apply,
     Picker,
     Other(PathBuf),
+    Extra(Extra),
 }
 
 impl Selection {
@@ -80,6 +92,7 @@ impl Selection {
             Panel::List => label::IV_MOD_PACKAGES,
             Panel::Manage => label::MOD_MANAGE,
             Panel::Files(_) => label::MOD_BROWSE,
+            Panel::Reading(_) => label::READING,
             Panel::Included => label::MOD_EXAMPLES,
             Panel::Remove(_) => label::MOD_DELETE,
             Panel::Review(ref e) if e.file.is_none() => label::MOD_DELETE,
@@ -90,6 +103,7 @@ impl Selection {
     pub fn hint(&self, row: usize) -> &str {
         match &self.panel {
             Panel::Files(browser) => browser.hint(),
+            Panel::Reading(_) => label::READING,
             Panel::Included => label::MOD_BUILTIN_HINT,
             Panel::Review(e) if e.file.is_none() => label::MOD_REMOVE_HINT,
             Panel::Remove(_) => label::MOD_REMOVE_HINT,
@@ -227,6 +241,7 @@ impl Selection {
                 rows
             }
             Panel::Files(browser) => browser.rows(),
+            Panel::Reading(_) => vec![row(label::CANCEL)],
             Panel::Remove(offset) => {
                 let mut rows = self
                     .catalog
@@ -300,18 +315,63 @@ impl Selection {
         Ok(PackageAction::Focus(0))
     }
 
-    pub fn import_file(&mut self, path: PathBuf) -> Result<PackageAction> {
+    // Keep the SDL loop live while inspecting large or remote archives. A
+    // cancelled read owns no profile state and can never replace a later job.
+    pub fn import_file(&mut self, data: &Path, path: PathBuf) -> Result<PackageAction> {
+        let data = data.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        let reader = Arc::new(Mutex::new(receiver));
+        let weak = Arc::downgrade(&reader);
+        std::thread::Builder::new()
+            .name("mod-reader".into())
+            .spawn(move || {
+                let result = Self::inspect(&data, path, &|| weak.strong_count() == 0)
+                    .map_err(|e| e.to_string());
+                let _ = sender.send(result);
+            })?;
+        self.panel = Panel::Reading(reader);
+        Ok(PackageAction::Focus(0))
+    }
+
+    pub fn poll_file(&mut self) -> Option<Result<PackageAction>> {
+        let Panel::Reading(job) = &self.panel else {
+            return None;
+        };
+        let result = job.lock().unwrap().try_recv();
+        if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return None;
+        }
+        self.panel = Panel::Manage;
+        Some(match result {
+            Ok(Ok(Inspected::Package(manifest, file))) => self.preview(manifest, file),
+            Ok(Ok(Inspected::Other(path))) => Ok(PackageAction::Other(path)),
+            Ok(Ok(Inspected::Extra(extra))) => Ok(PackageAction::Extra(extra)),
+            Ok(Err(reason)) => Err(reason.into()),
+            Err(_) => Err("Mod reader stopped".into()),
+        })
+    }
+
+    fn inspect(data: &Path, path: PathBuf, cancel: &dyn Fn() -> bool) -> Result<Inspected> {
         use std::io::{Read, Seek};
-        if path.is_dir()
-            || !path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
-        {
-            return Ok(PackageAction::Other(path));
+        if path.is_dir() {
+            return Ok(Inspected::Other(path));
         }
         let mut file = fs::File::open(&path)?;
-        if !file.metadata()?.is_file() {
-            return Err("Choose a local ZIP file".into());
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err("Choose a local file".into());
+        }
+        let other = |file| -> Result<Inspected> {
+            Ok(match inspect_extra(data, &path, file, cancel)? {
+                Some(extra) => Inspected::Extra(extra),
+                None => Inspected::Other(path.clone()),
+            })
+        };
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+        {
+            return other(file);
         }
         let manifest = {
             let mut zip = zip::ZipArchive::new(&mut file)?;
@@ -319,7 +379,9 @@ impl Selection {
                 (n.ok()?.rsplit('/').next() == Some("mod.toml")).then_some(index)
             });
             let Some(index) = indices.next() else {
-                return Ok(PackageAction::Other(path));
+                drop(indices);
+                drop(zip);
+                return other(file);
             };
             if indices.next().is_some() {
                 return Err("Use one mod per ZIP".into());
@@ -335,16 +397,30 @@ impl Selection {
             }
             toml::from_str::<Manifest>(&text)?
         };
-        if file.metadata()?.len() > 512 << 20 {
+        if meta.len() > 512 << 20 {
             return Err("Expected a mod ZIP up to 512 MiB".into());
         }
         file.rewind()?;
         let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
-        self.preview(
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut file = file.take(meta.len() + 1);
+        loop {
+            if cancel() {
+                return Err("Cancelled".into());
+            }
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        if file.limit() != 1 {
+            return Err("File changed during import".into());
+        }
+        Ok(Inspected::Package(
             manifest,
             Source::Zip(path, format!("{:x}", hash.finalize())),
-        )
+        ))
     }
 
     fn stage_edit(&mut self, edit: Edit) {
@@ -404,7 +480,10 @@ impl Selection {
             }
             Panel::List => focus = self.toggle(row),
             Panel::Manage => match label {
-                label::MOD_BROWSE => self.panel = Panel::Files(Browser::open(data, false)?),
+                label::MOD_BROWSE => {
+                    self.panel =
+                        Panel::Files(Browser::open(data, false)?.with_extensions(EXTRA_EXTENSIONS))
+                }
                 label::PACK_ZIP => return Ok(Picker),
                 label::MOD_EXAMPLES => self.panel = Panel::Included,
                 label::MOD_DELETE => self.panel = Panel::Remove(0),
@@ -428,7 +507,7 @@ impl Selection {
                 } {
                     Pick::Stay(i) => focus = i,
                     Pick::Exit => self.panel = Panel::Manage,
-                    Pick::Open(path) => return self.import_file(path),
+                    Pick::Open(path) => return self.import_file(data, path),
                 }
             }
             Panel::Included if label != label::GO_BACK => {
@@ -453,7 +532,9 @@ impl Selection {
                 let edit = edit.clone();
                 self.stage_edit(edit);
             }
-            Panel::Included | Panel::Remove(_) | Panel::Review(_) => self.panel = Panel::Manage,
+            Panel::Included | Panel::Reading(_) | Panel::Remove(_) | Panel::Review(_) => {
+                self.panel = Panel::Manage
+            }
         }
         Ok(Focus(focus))
     }

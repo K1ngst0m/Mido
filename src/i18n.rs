@@ -102,6 +102,7 @@ catalog! {
     IV_HD_TEXTURES => "HD textures", "HD テクスチャ", "高清贴图";
     IV_BUTTON_ICONS => "Button icons", "ボタン表示", "按键图标";
     MOD_BROWSE => "Browse with controller", "コントローラーで選択", "用手柄选择文件";
+    MOD_PROFILE_FOLDER => "Game Mods folder", "ゲームの Mod フォルダー", "游戏 Mod 文件夹";
     MOD_BROWSE_HINT => "Select a folder to browse local files.", "フォルダーを選択してください。", "选择文件夹查看本机文件。";
     MOD_USE_FOLDER => "Use this folder", "このフォルダーを使用", "使用此文件夹";
     MOD_EMPTY => "No mod files here. Go back to choose another folder.", "ファイルがありません。別のフォルダーを選択してください。", "没有可用的模组文件，请返回选择其他文件夹。";
