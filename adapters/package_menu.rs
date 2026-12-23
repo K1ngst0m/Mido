@@ -134,6 +134,19 @@ impl Selection {
         }
     }
 
+    pub fn retry_hint(&self, notice: &str) -> Option<&'static str> {
+        if !self.changed() || notice.is_empty() {
+            return None;
+        }
+        Some(if notice.starts_with(label::MOD_CONFLICT) {
+            label::MOD_DISABLE_ONE
+        } else if notice.starts_with(label::MOD_DEPENDENCY) {
+            label::MOD_CHECK_ORDER
+        } else {
+            label::PENDING
+        })
+    }
+
     pub fn review(&self) -> Option<(String, String)> {
         if let Panel::Reading(job) = &self.panel {
             return Some((

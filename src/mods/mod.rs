@@ -94,18 +94,48 @@ pub fn local(root: &Path, path: &str) -> Result<Vec<u8>> {
     }
     Ok(fs::read(file)?)
 }
+/// Keep precise diagnostics for setup and logs, while giving both game
+/// menus the IDs to act on before a potentially long resource path.
+#[derive(Debug)]
+pub enum Conflict {
+    Excludes(String, String),
+    Overlap(String, String, String),
+    Requires(String, String),
+}
+impl std::error::Error for Conflict {}
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Excludes(a, b) => write!(f, "{a} conflicts with {b}"),
+            Self::Overlap(a, b, key) => write!(f, "Conflicting edits to {key} by {a} and {b}"),
+            Self::Requires(id, dep) => write!(f, "{id} requires {dep} earlier in load order"),
+        }
+    }
+}
+impl Conflict {
+    pub fn notice(&self) -> String {
+        use crate::i18n as t;
+        match self {
+            Self::Excludes(a, b) => format!("{}  {a} / {b}", t::MOD_CONFLICT),
+            Self::Overlap(a, b, key) => format!("{}  {a} / {b}  ({key})", t::MOD_CONFLICT),
+            Self::Requires(id, dep) => format!("{}  {dep} > {id}", t::MOD_DEPENDENCY),
+        }
+    }
+}
+
 pub fn claim(owners: &mut BTreeMap<String, String>, key: String, m: &Manifest) -> Result<()> {
-    if let Some(prev) = owners.insert(key.clone(), m.id.clone()) {
+    if let Some(prev) = owners.get(&key) {
         if prev.starts_with('@')
-            || !m.overrides.contains(&prev)
+            || !m.overrides.contains(prev)
             || matches!(
                 key.as_str(),
                 "battle_reward" | "battle_experience" | "skill_cost"
             )
-            || prev == m.id
+            || prev == &m.id
         {
-            return Err(format!("Conflicting edits to {key} by {prev} and {}", m.id).into());
+            return Err(Conflict::Overlap(prev.clone(), m.id.clone(), key).into());
         }
     }
+    owners.insert(key, m.id.clone());
     Ok(())
 }

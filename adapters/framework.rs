@@ -11,7 +11,8 @@ pub use install::install_into;
 pub(crate) use mido::mods::charset;
 use mido::mods::transaction::Batch;
 use mido::mods::{
-    archive, claim, code, language, local, message, model, original, safe_path, Manifest, Profile,
+    archive, claim, code, language, local, message, model, original, safe_path, Conflict, Manifest,
+    Profile,
 };
 pub use selection::{PackageAction, Selection};
 use serde::Deserialize;
@@ -81,7 +82,15 @@ impl Active {
                 .spawn(|| {
                     Self::load_inner(options, Some((catalog, choices)))
                         .map(drop)
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| {
+                            if choices.is_some() {
+                                if let Some(conflict) = e.downcast_ref::<Conflict>() {
+                                    log::warn!("{conflict}");
+                                    return conflict.notice();
+                                }
+                            }
+                            e.to_string()
+                        })
                 })
                 .join()
                 .map_err(|_| "Mod verification failed")?
@@ -178,7 +187,7 @@ impl Active {
         let title = Title::load(&options.game)?;
         let mut digest = Sha256::new();
         let mut active = BTreeSet::new();
-        let mut conflicts = BTreeMap::new();
+        let mut conflicts: BTreeMap<String, String> = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let mut content = BTreeMap::<String, Vec<u8>>::new();
         let mut members = BTreeMap::new();
@@ -238,17 +247,17 @@ impl Active {
             }
             for dep in &m.requires {
                 if !active.contains(dep) {
-                    return Err(format!("{id} requires {dep} earlier in load order").into());
+                    return Err(Conflict::Requires(id.clone(), dep.clone()).into());
                 }
             }
             if let Some(other) = conflicts.get(id) {
-                return Err(format!("{other} conflicts with {id}").into());
+                return Err(Conflict::Excludes(other.to_owned(), id.clone()).into());
             }
             for dep in &m.conflicts {
                 if active.contains(dep) || id == dep {
-                    return Err(format!("{id} conflicts with {dep}").into());
+                    return Err(Conflict::Excludes(id.clone(), dep.clone()).into());
                 }
-                conflicts.insert(dep.clone(), id);
+                conflicts.insert(dep.clone(), id.clone());
             }
             // Whole files, archive members, scripts and patches can change
             // progression. Table mirrors validate layout only, not values.

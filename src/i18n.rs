@@ -108,6 +108,10 @@ catalog! {
     MOD_EMPTY => "No mod files here. Go back to choose another folder.", "ファイルがありません。別のフォルダーを選択してください。", "没有可用的模组文件，请返回选择其他文件夹。";
     MOD_MANAGE => "Install, update or remove", "追加・更新・削除", "安装、更新或卸载";
     MOD_EXAMPLES => "Included mods", "付属のMOD", "内置模组";
+    MOD_CONFLICT => "Mod conflict", "MODの競合", "模组冲突";
+    MOD_DISABLE_ONE => "Turn one off and retry", "片方を無効にして再試行", "关闭其中一个再重试";
+    MOD_DEPENDENCY => "Required mod first", "必要なMODを先に有効に", "先启用所需模组";
+    MOD_CHECK_ORDER => "Check load order", "読み込み順を確認", "检查加载顺序";
     MOD_UPDATE => "Update", "更新", "更新";
     MOD_DELETE => "Uninstall mod", "MODを削除", "卸载模组";
     MOD_REVIEW => "Review changes", "変更を確認", "核对更改";
@@ -118,7 +122,7 @@ catalog! {
     MOD_ADD => "Add to profile", "追加", "添加到配置";
     MOD_REMOVE_HINT => "Only the installed copy is removed. Your saves and source files stay intact.", "インストールしたコピーのみ削除します。セーブと元ファイルは残ります。", "只删除安装的副本，保留存档和原文件。";
     MOD_STAGED => "Review pending changes, then apply and restart.", "変更を確認して適用後に再起動します。", "请核对待生效的更改，再应用并重启。";
-    MOD_AUTOMATIC => "Choose a ZIP. A matching ID updates the installed version.", "同じ ID の ZIP を選ぶと更新します。", "选择 ZIP。相同 ID 会更新已有版本。";
+    MOD_AUTOMATIC => "Choose an archive. A matching package ID updates the installed version.", "同じ ID のパッケージを選ぶと更新します。", "选择压缩包。相同 ID 会更新已有版本。";
     MOD_BUILTIN_HINT => "Included with this game. Review before adding.", "付属のMODを確認して追加します。", "游戏自带的模组，确认后添加。";
     MOD_INACTIVE => "Installed, inactive", "未使用", "已安装，未生效";
     MOD_SKIPPED_LOCALE => "Skipped for the current text language.", "現在の言語では使用しません。", "当前文本语言与此模组不匹配。";
@@ -638,6 +642,26 @@ catalog! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn package_conflicts_keep_the_ids_and_action_independent_of_the_locale() {
+        use crate::mods::Conflict;
+        let clash = Conflict::Overlap("payout".into(), "sapphire".into(), "battle_reward".into());
+        let dep = Conflict::Requires("addon".into(), "core".into());
+        assert_eq!(
+            clash.to_string(),
+            "Conflicting edits to battle_reward by payout and sapphire"
+        );
+        assert_eq!(dep.to_string(), "addon requires core earlier in load order");
+        for locale in ["en", "zh-Hans", "ja"] {
+            let catalog = Catalog::new(locale, Default::default());
+            assert!(catalog
+                .get(&clash.notice())
+                .ends_with("payout / sapphire  (battle_reward)"));
+            assert!(catalog.get(&dep.notice()).ends_with("core > addon"));
+            assert!(!catalog.get(&clash.notice()).contains('\x1f'));
+        }
+    }
+
     #[test]
     fn built_in_menus_have_glyphs_without_system_cjk_fonts() {
         use ab_glyph::{Font, FontRef};

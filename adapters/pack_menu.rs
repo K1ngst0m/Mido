@@ -142,7 +142,14 @@ impl Manager {
         if screen == Screen::Apply {
             if let Some((from, to)) = self.changing_pack() {
                 return Some((
-                    format!("{}  {from}", t::CURRENT),
+                    format!(
+                        "{}  {from}",
+                        if self.hd_off {
+                            t::PACK_COUNT
+                        } else {
+                            t::CURRENT
+                        }
+                    ),
                     format!("{}  {to}", t::MOD_NEXT),
                 ));
             }
