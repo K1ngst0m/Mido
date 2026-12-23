@@ -143,7 +143,11 @@ impl Selection {
         };
         let edit = self.edits.iter().find(|e| e.id == id);
         let version = edit.map(|e| &e.version).or_else(|| self.versions.get(id));
-        let title = version.map_or_else(|| id.to_owned(), |v| format!("{id}  {v}"));
+        let title = match (self.versions.get(id), version) {
+            (Some(old), Some(new)) if old != new => format!("{id}  {old} > {new}"),
+            (_, Some(v)) => format!("{id}  {v}"),
+            _ => id.to_owned(),
+        };
         let value = if let Some(edit) = edit {
             if edit.file.is_none() {
                 label::PACK_REMOVE.into()

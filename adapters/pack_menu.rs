@@ -473,13 +473,17 @@ impl Menu {
                     tx.draft = tx.original.clone();
                     tx.draft.packs.remove(i);
                 }
-                if let Err(e) = tx.draft.commit(&self.data, &tx.original, tx.stage.take()) {
-                    tx.reset();
+                let mut batch = mido::mods::transaction::Batch::default();
+                let result = tx
+                    .draft
+                    .publish(&self.data, &tx.original, tx.stage.take(), &mut batch)
+                    .and_then(|_| self.finish_packs(batch));
+                if let Err(e) = result {
+                    self.textures.reset();
                     self.texture_page(Library, 0);
                     self.notice = e.to_string();
                     return false;
                 }
-                self.finish_packs();
                 return true;
             }
             _ => (),

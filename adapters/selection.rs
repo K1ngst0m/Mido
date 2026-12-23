@@ -148,7 +148,8 @@ impl Selection {
     pub(super) fn filter(&self, plan: &mut Profile) {
         plan.packages.retain(|p| !self.staged.disabled.contains(p));
     }
-    pub fn apply(&self, options: &Options) -> Result<()> {
+    /// Keep the previous generation until the host saves any pending settings.
+    pub fn apply(&self, options: &Options) -> Result<Batch> {
         let source = options.data.join("profile.toml");
         let source = options.profile.as_deref().unwrap_or(&source);
         self.check(&Self::reload(&options.data, source)?)?;
@@ -180,8 +181,7 @@ impl Selection {
             update.publish(Some(options), Some(self))?;
         }
         self.save(&mut batch)?;
-        batch.finish();
-        Ok(())
+        Ok(batch)
     }
 
     fn save(&self, batch: &mut Batch) -> Result<()> {

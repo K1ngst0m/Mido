@@ -10,6 +10,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 #[derive(Default)]
+#[must_use = "finish the batch after the last write or drop it to roll back"]
 pub struct Batch {
     backups: Vec<(PathBuf, Option<NamedTempFile>)>,
     added: Vec<Generation>,

@@ -179,6 +179,7 @@ impl Library {
 
     /// The game session lock serializes writers. Publish the new index before
     /// retiring a generation. No paths supplied by the player are deleted.
+    #[cfg(test)]
     pub fn commit(&self, data: &Path, previous: &Self, stage: Option<Staged>) -> Result<()> {
         let mut batch = mido::mods::transaction::Batch::default();
         self.publish(data, previous, stage, &mut batch)?;
@@ -186,7 +187,7 @@ impl Library {
         Ok(())
     }
 
-    fn publish(
+    pub(crate) fn publish(
         &self,
         data: &Path,
         previous: &Self,
