@@ -112,8 +112,8 @@ catalog! {
     MOD_DISABLE_ONE => "Turn one off and retry", "片方を無効にして再試行", "关闭其中一个再重试";
     MOD_DEPENDENCY => "Required mod first", "必要なMODを先に有効に", "先启用所需模组";
     MOD_ORDER => "Change load order", "読み込み順の変更", "调整加载顺序";
-    MOD_ORDER_PICK => "Choose a mod to move. Load required mods first.", "移動するMODを選択。必要なMODは先に読み込みます。", "选择要移动的模组，依赖的模组应排在前面。";
-    MOD_ORDER_TO => "Choose its new position. Go back to cancel the move.", "移動先を選択。戻ると移動を取り消します。", "选择移动到的位置，返回可取消移动。";
+    MOD_ORDER_PICK => "Choose a mod to move. Load required mods first.", "移動するMODを選択。必要なMODは先に読み込みます。", "选择要移动的模组。先加载所需模组。";
+    MOD_ORDER_TO => "Choose its new position. Go back to cancel the move.", "移動先を選択。戻ると移動を取り消します。", "选择新位置，返回可取消移动。";
     MOD_ORDER_RESET => "Reset load order", "読み込み順を戻す", "恢复加载顺序";
     MOD_CHECK_ORDER => "Check load order", "読み込み順を確認", "检查加载顺序";
     MOD_UPDATE => "Update", "更新", "更新";
