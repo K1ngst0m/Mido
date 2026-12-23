@@ -60,7 +60,12 @@ impl Active {
                 let path = options.profile.as_ref().unwrap_or(&default);
                 Ok(Self {
                     temp: Some(tempfile::Builder::new().prefix("mido-").tempdir()?),
-                    selection: Selection::recover(&options.data, path, err.to_string()),
+                    selection: Selection::recover(
+                        &options.data,
+                        path,
+                        err.downcast_ref::<Conflict>()
+                            .map_or_else(|| err.to_string(), Conflict::notice),
+                    ),
                     ..Self::default()
                 })
             }
@@ -247,7 +252,13 @@ impl Active {
             }
             for dep in &m.requires {
                 if !active.contains(dep) {
-                    return Err(Conflict::Requires(id.clone(), dep.clone()).into());
+                    return Err(Conflict::dependency(
+                        id,
+                        dep,
+                        &plan.packages,
+                        result.selection.contains(dep),
+                    )
+                    .into());
                 }
             }
             if let Some(other) = conflicts.get(id) {

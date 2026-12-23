@@ -150,6 +150,9 @@ impl Selection {
         self.order.clear();
         self.panel = Panel::List;
     }
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.packages.iter().any(|name| name == id)
+    }
     pub(super) fn filter(&self, plan: &mut Profile) {
         plan.packages.retain(|p| !self.staged.disabled.contains(p));
     }

@@ -274,6 +274,14 @@ impl Selection {
             label::MOD_DISABLE_ONE
         } else if notice.starts_with(label::MOD_DEPENDENCY) {
             label::MOD_CHECK_ORDER
+        } else if notice.starts_with(label::MOD_INSTALL_DEP) {
+            label::IV_INSTALL_MOD
+        } else if notice.starts_with(label::MOD_ENABLE_DEP) {
+            label::MOD_ENABLE_DEP
+        } else if notice.starts_with(label::MOD_LOCALE_DEP) {
+            label::LANGUAGES
+        } else if notice.starts_with(label::MOD_SELF_DEP) {
+            label::MOD_MANAGE
         } else {
             label::PENDING
         })

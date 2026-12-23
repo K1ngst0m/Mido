@@ -94,13 +94,22 @@ pub fn local(root: &Path, path: &str) -> Result<Vec<u8>> {
     }
     Ok(fs::read(file)?)
 }
+#[derive(Debug)]
+pub enum Requirement {
+    Install,
+    Enable,
+    MoveEarlier,
+    Language,
+    SelfReference,
+}
+
 /// Keep precise diagnostics for setup and logs, while giving both game
 /// menus the IDs to act on before a potentially long resource path.
 #[derive(Debug)]
 pub enum Conflict {
     Excludes(String, String),
     Overlap(String, String, String),
-    Requires(String, String),
+    Requires(String, String, Requirement),
 }
 impl std::error::Error for Conflict {}
 impl std::fmt::Display for Conflict {
@@ -108,17 +117,52 @@ impl std::fmt::Display for Conflict {
         match self {
             Self::Excludes(a, b) => write!(f, "{a} conflicts with {b}"),
             Self::Overlap(a, b, key) => write!(f, "Conflicting edits to {key} by {a} and {b}"),
-            Self::Requires(id, dep) => write!(f, "{id} requires {dep} earlier in load order"),
+            Self::Requires(id, dep, reason) => match reason {
+                Requirement::Install => write!(f, "{id} requires {dep} to be installed"),
+                Requirement::Enable => write!(f, "{id} requires {dep} to be enabled"),
+                Requirement::MoveEarlier => write!(f, "{id} requires {dep} earlier in load order"),
+                Requirement::Language => {
+                    write!(f, "{id} requires {dep}, skipped for this text language")
+                }
+                Requirement::SelfReference => write!(f, "{id} requires itself"),
+            },
         }
     }
 }
 impl Conflict {
+    /// Only called for a dependency that has not loaded. A selected
+    /// package before this one could only have been skipped by locale.
+    pub fn dependency(id: &str, dep: &str, selected: &[String], installed: bool) -> Self {
+        let reason = if id == dep {
+            Requirement::SelfReference
+        } else if !installed {
+            Requirement::Install
+        } else if !selected.iter().any(|p| p == dep) {
+            Requirement::Enable
+        } else if selected.iter().take_while(|p| *p != id).any(|p| p == dep) {
+            Requirement::Language
+        } else {
+            Requirement::MoveEarlier
+        };
+        Self::Requires(id.into(), dep.into(), reason)
+    }
     pub fn notice(&self) -> String {
         use crate::i18n as t;
         match self {
             Self::Excludes(a, b) => format!("{}  {a} / {b}", t::MOD_CONFLICT),
             Self::Overlap(a, b, key) => format!("{}  {a} / {b}  ({key})", t::MOD_CONFLICT),
-            Self::Requires(id, dep) => format!("{}  {dep} > {id}", t::MOD_DEPENDENCY),
+            Self::Requires(id, dep, reason) => {
+                let message = match reason {
+                    Requirement::Install => t::MOD_INSTALL_DEP,
+                    Requirement::Enable => t::MOD_ENABLE_DEP,
+                    Requirement::Language => t::MOD_LOCALE_DEP,
+                    Requirement::MoveEarlier => {
+                        return format!("{}  {dep} > {id}", t::MOD_DEPENDENCY)
+                    }
+                    Requirement::SelfReference => return format!("{}  {id}", t::MOD_SELF_DEP),
+                };
+                format!("{message}  {dep}  ({id})")
+            }
         }
     }
 }

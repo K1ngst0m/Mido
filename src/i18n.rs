@@ -110,7 +110,11 @@ catalog! {
     MOD_EXAMPLES => "Included mods", "付属のMOD", "内置模组";
     MOD_CONFLICT => "Mod conflict", "MODの競合", "模组冲突";
     MOD_DISABLE_ONE => "Turn one off and retry", "片方を無効にして再試行", "关闭其中一个再重试";
-    MOD_DEPENDENCY => "Required mod first", "必要なMODを先に有効に", "先启用所需模组";
+    MOD_DEPENDENCY => "Load required mod first", "必要なMODを先に読み込み", "先加载所需模组";
+    MOD_INSTALL_DEP => "Install required mod", "必要なMODを追加", "安装所需模组";
+    MOD_ENABLE_DEP => "Enable required mod", "必要なMODを有効に", "启用所需模组";
+    MOD_LOCALE_DEP => "Check mod text language", "MODの言語を確認", "模组语言不匹配";
+    MOD_SELF_DEP => "Mod requires itself", "同じMODは選択できません", "无法加载模组";
     MOD_ORDER => "Change load order", "読み込み順の変更", "调整加载顺序";
     MOD_ORDER_PICK => "Choose a mod to move. Load required mods first.", "移動するMODを選択。必要なMODは先に読み込みます。", "选择要移动的模组。先加载所需模组。";
     MOD_ORDER_TO => "Choose its new position. Go back to cancel the move.", "移動先を選択。戻ると移動を取り消します。", "选择新位置，返回可取消移动。";
@@ -650,7 +654,16 @@ mod tests {
     fn package_conflicts_keep_the_ids_and_action_independent_of_the_locale() {
         use crate::mods::Conflict;
         let clash = Conflict::Overlap("payout".into(), "sapphire".into(), "battle_reward".into());
-        let dep = Conflict::Requires("addon".into(), "core".into());
+        let dep = Conflict::dependency("addon", "core", &["addon".into(), "core".into()], true);
+        let disabled = Conflict::dependency("addon", "core", &["addon".into()], true);
+        let missing = Conflict::dependency("addon", "core", &["addon".into()], false);
+        let locale_skip =
+            Conflict::dependency("addon", "core", &["core".into(), "addon".into()], true);
+        let invalid = Conflict::dependency("addon", "addon", &["addon".into()], true);
+        assert!(disabled.notice().starts_with(MOD_ENABLE_DEP));
+        assert!(missing.notice().starts_with(MOD_INSTALL_DEP));
+        assert!(locale_skip.notice().starts_with(MOD_LOCALE_DEP));
+        assert!(invalid.notice().starts_with(MOD_SELF_DEP));
         assert_eq!(
             clash.to_string(),
             "Conflicting edits to battle_reward by payout and sapphire"
@@ -662,7 +675,9 @@ mod tests {
                 .get(&clash.notice())
                 .ends_with("payout / sapphire  (battle_reward)"));
             assert!(catalog.get(&dep.notice()).ends_with("core > addon"));
-            assert!(!catalog.get(&clash.notice()).contains('\x1f'));
+            for err in [&clash, &dep, &disabled, &missing, &locale_skip, &invalid] {
+                assert!(!catalog.get(&err.notice()).contains('\x1f'));
+            }
         }
     }
 
