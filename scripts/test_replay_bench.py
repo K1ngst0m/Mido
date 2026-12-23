@@ -126,6 +126,37 @@ class Bench(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inside the warm cache"):
             bench.profile(primer/"trial", tape, None, self.route["seed"], primer)
 
+    def test_warm_repeats_match_each_other_per_build(self):
+        for side, paths in (("A", self.args.before), ("B", self.args.after)):
+            paths.append(self.run_dir(side + "2"))
+            for path in paths:
+                data = bench.read_json(path/"result.json")
+                data.update(binary=side, primer_sha256=side, sampling="ramp")
+                save(path/"result.json", data)
+        bench.compare(self.args)
+        path = self.args.after[1]/"result.json"
+        for key in ("primer_sha256", "sampling"):
+            data = bench.read_json(self.args.after[0]/"result.json")
+            data[key] = "different"
+            save(path, data)
+            with self.assertRaisesRegex(ValueError, "between repeats"):
+                bench.compare(self.args)
+
+    def test_hd_decoding_and_native_bypass(self):
+        path = self.args.after[0]
+        data = bench.read_json(path/"result.json")
+        data["values"]["decoded"] = "3"
+        save(path/"result.json", data)
+        with self.assertRaisesRegex(ValueError, "native mode"):
+            bench.load_run(path, self.plan)
+        data.update(hd="hd", pack="my-pack")
+        save(path/"result.json", data)
+        self.assertEqual(bench.load_run(path, self.plan)[2]["decoded"], 3)
+        data["values"]["decoded"] = "0"
+        save(path/"result.json", data)
+        with self.assertRaisesRegex(ValueError, "did not decode"):
+            bench.load_run(path, self.plan)
+
     def test_actual_scale_must_match_requested(self):
         file = self.home/"B/result.json"
         data = bench.read_json(file)

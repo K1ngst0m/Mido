@@ -197,6 +197,11 @@ def load_run(path, plan):
         raise ValueError(f"{path} fell back to a different internal resolution")
     if data["hd"] not in ("hd", "native") or (data["pack"] == "off") != (data["hd"] == "native"):
         raise ValueError(f"{path} has inconsistent HD status")
+    decoded = int(counts["decoded"]) if "decoded" in counts else None
+    if data["hd"] == "hd" and decoded == 0:
+        raise ValueError(f"{path} did not decode any replacement textures")
+    if data["hd"] == "native" and decoded:
+        raise ValueError(f"{path} decoded textures in native mode")
     power = []
     if (path / "power.tsv").is_file():
         with (path / "power.tsv").open() as stream:
@@ -208,7 +213,8 @@ def load_run(path, plan):
     direct = counts["direct"] if "direct" in counts else counts["direct_instructions"]
     progress = (fingerprint(data["save"]), int(counts["audio_samples"]), int(direct))
     return identity, progress, dict(rows=rows, power=power, path=path.name,
-                                    trial=data["trial"], binary=data["binary"])
+                                    trial=data["trial"], binary=data["binary"], decoded=decoded,
+                                    sampling=data.get("sampling"), primer=data.get("primer_sha256"))
 
 
 def watt_seconds(power, start, end):
@@ -282,11 +288,17 @@ def compare(args):
     cache = set()
     for label, paths in (("before", args.before), ("after", args.after)):
         grouped = collections.defaultdict(list)
+        settings = {}
         for path in sorted(paths):
             if path.resolve() in paths_seen:
                 raise ValueError(f"Duplicate run: {path}")
             paths_seen.add(path.resolve())
             identity, progress, run = load_run(path, plan)
+            # Builds can have different caches and different defaults.
+            # Repetitions of one build must use the same primer and mode.
+            config = run["primer"], run["sampling"]
+            if settings.setdefault(identity, config) != config:
+                raise ValueError(f"{path} changed the cache primer or sampling between repeats")
             key, n, quality, *_ = identity
             game = plan["routes"][key]["game"]
             binaries[game, label].add(run["binary"])
@@ -319,7 +331,8 @@ def compare(args):
             full.add(run, 2, n)
             pairs.setdefault("runs", []).append(dict(side=label, run=run["path"],
                 trial=run["trial"], binary=run["binary"], key=key, quality=quality,
-                frames=n, samples=samples, full=full.summarize(), selected=selected.summarize()))
+                frames=n, samples=samples, full=full.summarize(), selected=selected.summarize(),
+                decoded=run["decoded"], sampling=run["sampling"], primer_sha256=run["primer"]))
         pairs[label] = {k: sorted(v) for k, v in grouped.items()}
     if pairs["before"] != pairs["after"]:
         raise ValueError("The two sides have different settings, repetitions or progress")
@@ -474,6 +487,7 @@ def record(args):
     with tempfile.TemporaryDirectory(dir=args.directory) as temp:
         data = Path(temp).resolve()
         env = profile(data, tape, user if user.exists() else None, route["seed"], args.cache)
+        primer = fingerprint(user_tree(data/"cache")) if args.cache else None
         if args.sampling:
             env[("MASAKADO" if game == "iv" else "DAGDA") + "_SAMPLING"] = args.sampling
         command = replay_command(args, data, tape, frames)
@@ -492,7 +506,7 @@ def record(args):
         if "presentation=shared-vulkan" not in text or not audio or audio[1] in {"dummy", "disk"}:
             raise ValueError(f"Expected shared Vulkan and SDL audio, see {log}")
         if args.hd:
-            if (game == "iv" and int(fields.get("decoded", 0)) == 0 or
+            if (int(fields.get("decoded", 0)) == 0 or
                     game == "iva" and "mounted=true" not in text):
                 raise ValueError(f"No active HD pack, see {log}")
             if digest(args.hd / "library.json") != pack:
@@ -508,7 +522,8 @@ def record(args):
                       output=f"{args.display} 16:10 shared-vulkan {audio[1]}",
                       binary=digest(args.binary), scale=args.scale, mode="rt",
                       hd="hd" if args.hd else "native", save=user_tree(data/"user"),
-                      power=args.power.name if args.power else None, sampling=args.sampling)
+                      power=args.power.name if args.power else None, sampling=args.sampling,
+                      primer_sha256=primer)
         (args.directory/"result.json").write_text(json.dumps(report, indent=2) + "\n")
         load_run(args.directory, plan)
         if args.keep_cache:
