@@ -8,6 +8,10 @@ Example (run separately for each cache policy):
   replay-bench.py record plan.json intro fixture/ A1 --binary GAME --rom ROM --display 1280x800@60
   replay-bench.py compare plan.json report.json --before results/A* --after results/B*
 
+For warm repeats, add --keep-cache to a cold record run, then pass that
+run's cache/ to --cache for each repeat. Prime each build and quality
+separately. Keep primer runs out of the warm results.
+
 The private route map is keyed by recording ID. Each entry contains game,
 frames, tape (raw replay with a fixed clock), sha (input SHA-256), user (seed
 directory or null), save and goal (starting and final file hashes relative to
@@ -349,7 +353,7 @@ def user_tree(path):
     return {str(p.relative_to(path)): digest(p) for p in path.rglob("*") if p.is_file()}
 
 
-def profile(data, tape, user, seed, cache):
+def profile(data, tape, user, seed, cache, *, discovery=False):
     with tape.open() as stream:
         if not re.fullmatch(r"clock [0-9]+", stream.readline().strip()):
             raise ValueError("A fixed recording clock is required")
@@ -360,9 +364,15 @@ def profile(data, tape, user, seed, cache):
     env = {k: v for k, v in os.environ.items() if not k.startswith((
         "RL_", "RECOMPLAUNCHER_", "DAGDA_", "MASAKADO_", "ZAKURO_", "MIDO_",
         "SteamAppId", "SteamGameId"))}
-    if cache:
+    if cache and discovery:
         cache.mkdir(parents=True, exist_ok=True)
         (data/"cache").symlink_to(cache.resolve(), target_is_directory=True)
+    elif cache:
+        # Driver and game caches can both change on exit. Mutating the
+        # primer makes a second measured run warmer than the first one.
+        if (data/"cache").resolve().is_relative_to(cache.resolve()):
+            raise ValueError("Trial directory is inside the warm cache")
+        shutil.copytree(cache, data/"cache")
     env.update(MIDO_METRICS="1", XDG_CACHE_HOME=str(data/"cache"),
                XDG_DATA_HOME=str(data/"local"), XDG_CONFIG_HOME=str(data/"config"))
     return env
@@ -402,7 +412,7 @@ def survey(args):
             continue
         with tempfile.TemporaryDirectory(dir=args.directory) as temp:
             data = Path(temp).resolve()
-            env = profile(data, tape, user, info["seed"], args.directory/"cache")
+            env = profile(data, tape, user, info["seed"], args.directory/"cache", discovery=True)
             env.update(SDL_AUDIO_DRIVER="dummy", DAGDA_BENCHMARK="1", MASAKADO_UNPACED="1")
             cmd = replay_command(args, data, tape, route["frames"])
             log = args.directory / f"{key}.log"
@@ -501,6 +511,8 @@ def record(args):
                       power=args.power.name if args.power else None, sampling=args.sampling)
         (args.directory/"result.json").write_text(json.dumps(report, indent=2) + "\n")
         load_run(args.directory, plan)
+        if args.keep_cache:
+            (data/"cache").replace(args.directory/"cache")
 
 
 def main():
@@ -522,7 +534,9 @@ def main():
     run.add_argument("directory", type=Path, help="New results directory for this trial")
     run.add_argument("--display", required=True, help="Label for the test display, e.g. 1280x800@60")
     run.add_argument("--sampling", choices=("phased", "ramp", "adaptive", "midpoint"))
-    run.add_argument("--cache", type=Path, help="Private warmed cache directory, otherwise use fresh caches")
+    caches = run.add_mutually_exclusive_group()
+    caches.add_argument("--cache", type=Path, help="Copy a warmed cache for this trial, otherwise start cold")
+    caches.add_argument("--keep-cache", action="store_true", help="Keep the cold run's cache/ for warm repeats")
     run.add_argument("--hd", type=Path, help="Private texture-packs directory with library.json")
     run.add_argument("--power", type=Path, help="Optional APU power sensor in microwatts")
     run.set_defaults(action=record)

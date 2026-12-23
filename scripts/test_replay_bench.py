@@ -108,6 +108,24 @@ class Bench(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Starting files"):
             bench.profile(self.home, tape, seed, bench.fingerprint({}), None)
 
+    def test_warm_trials_never_write_to_the_primer(self):
+        tape = self.home/"inputs.txt"
+        tape.write_text("clock 123\n")
+        primer = self.home/"primer"
+        primer.mkdir()
+        (primer/"shader").write_text("first")
+        for i in range(2):
+            run = self.home/f"trial-{i}"
+            env = bench.profile(run, tape, None, self.route["seed"], primer)
+            game = Path(env["XDG_CACHE_HOME"])
+            self.assertEqual((game/"shader").read_text(), "first")
+            (game/"shader").write_text("later")
+            (game/"new").write_text("added")
+        self.assertEqual((primer/"shader").read_text(), "first")
+        self.assertFalse((primer/"new").exists())
+        with self.assertRaisesRegex(ValueError, "inside the warm cache"):
+            bench.profile(primer/"trial", tape, None, self.route["seed"], primer)
+
     def test_actual_scale_must_match_requested(self):
         file = self.home/"B/result.json"
         data = bench.read_json(file)
