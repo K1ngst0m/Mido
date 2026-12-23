@@ -11,6 +11,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod staging;
+pub use staging::Staging;
+
 const JOURNAL: &str = ".mido-pending.json";
 const BACKUP: &str = ".mido-before-";
 const CREATING: &str = ".mido-creating-";
@@ -272,6 +275,7 @@ pub(crate) fn interrupted(data: &Path) -> Result<bool> {
 
 /// Call only with the game's exclusive session lock held.
 pub(crate) fn recover_locked(data: &Path) -> Result<()> {
+    staging::reclaim(data);
     let path = data.join(JOURNAL);
     if interrupted(data)? {
         if !path.symlink_metadata()?.is_file() {
@@ -323,20 +327,26 @@ impl Batch {
         Ok(())
     }
 
-    pub fn created(&mut self, path: PathBuf, digest: String) -> Result<()> {
-        let mut g = Generation::new(&self.root, &path, digest)?;
-        let seal = tempfile::Builder::new()
+    /// Journal an addition *before* it can become visible outside the
+    /// extraction directory. A crash on either side of rename is recoverable.
+    pub fn promote(&mut self, source: &Path, path: &Path, digest: String) -> Result<()> {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err("Mod destination already exists".into()),
+        }
+        self.record_addition(source, path, digest)?;
+        fs::rename(source, path)?;
+        Ok(())
+    }
+
+    fn record_addition(&mut self, source: &Path, path: &Path, digest: String) -> Result<()> {
+        let mut g = Generation::new(&self.root, path, digest)?;
+        let (_, name) = tempfile::Builder::new()
             .prefix(CREATING)
             .rand_bytes(16)
-            .tempfile_in(&path)
-            .and_then(|f| f.keep().map_err(|e| e.error));
-        let (_, name) = match seal {
-            Ok(seal) => seal,
-            Err(e) => {
-                g.remove(&self.root)?;
-                return Err(e.into());
-            }
-        };
+            .tempfile_in(source)?
+            .keep()?;
         g.seal = Some(name.file_name().unwrap().to_str().unwrap().to_owned());
         self.pending.added.push(g);
         self.checkpoint()
@@ -403,6 +413,33 @@ mod tests {
     }
 
     #[test]
+    fn interruption_on_either_side_of_the_directory_rename() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("texture-packs");
+        fs::create_dir(&base)?;
+        for moved in [false, true] {
+            let stage = Staging::new(&base)?;
+            let dest = base.join(stage.pack_name());
+            let mut batch = Batch::new(temp.path());
+            let digest = "e".repeat(64);
+            fs::write(stage.path().join(".dagda"), &digest)?;
+            if moved {
+                batch.promote(stage.path(), &dest, digest)?;
+            } else {
+                batch.record_addition(stage.path(), &dest, digest)?;
+            }
+            assert_eq!(dest.exists(), moved);
+            assert!(interrupted(temp.path())?);
+            std::mem::forget(batch);
+            drop(stage);
+            recover_locked(temp.path())?;
+            assert!(!dest.exists());
+            assert!(!interrupted(temp.path())?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_setup_undoes_multiple_updates_but_not_manual_files() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -418,7 +455,7 @@ mod tests {
                 put(&mut b, &file, version)?;
             }
             put(&mut b, &new, "partial")?;
-            b.created(stage.clone(), "a".repeat(64))?;
+            b.record_addition(&stage, &stage, "a".repeat(64))?;
             b.retire(old.clone(), "a".repeat(64))?;
             assert!(put(&mut b, &root.join("profile.toml"), "no").is_err());
             assert!(interrupted(root)?);
@@ -447,7 +484,7 @@ mod tests {
         fs::write(&file, b"original")?;
         let lock = crate::saves::Session::lock(root)?;
         let mut batch = Batch::new(root);
-        batch.created(stage.clone(), "a".repeat(64))?;
+        batch.record_addition(&stage, &stage, "a".repeat(64))?;
         batch.retire(old.clone(), "a".repeat(64))?;
         put(&mut batch, &file, "first")?;
         put(&mut batch, &file, "second")?;
@@ -477,7 +514,7 @@ mod tests {
         fs::write(&file, b"original")?;
         let mut b = Batch::new(root);
         let stage = pack(root, 'x')?;
-        b.created(stage.clone(), "a".repeat(64))?;
+        b.record_addition(&stage, &stage, "a".repeat(64))?;
         put(&mut b, &file, "partial")?;
         fs::write(&file, b"external")?;
         drop(b);
@@ -505,7 +542,7 @@ mod tests {
         ] {
             assert!(put(&mut b, &root.join(path), "no").is_err());
         }
-        assert!(b.created(file.clone(), "a".repeat(64)).is_err());
+        assert!(b.record_addition(&file, &file, "a".repeat(64)).is_err());
         let mut g = Generation::new(root, &unrelated, "a".repeat(64))?;
         g.seal = Some(format!("{CREATING}{}", "Q".repeat(16)));
         b.pending.added.push(g);

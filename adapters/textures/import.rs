@@ -10,7 +10,7 @@ const MAX_PNG: u64 = 256 << 20;
 const MAX_CONFIG: u64 = 4 << 20;
 
 pub struct Staged {
-    pub(super) temp: tempfile::TempDir,
+    pub(super) temp: mido::mods::transaction::Staging,
     pub entry: Entry,
 }
 
@@ -268,10 +268,7 @@ pub fn stage(
     if managed.starts_with(&source) || source.starts_with(&managed) {
         return Err("Select a pack outside the managed texture directory.".into());
     }
-    let temp = tempfile::Builder::new()
-        .prefix("pack-")
-        .rand_bytes(16)
-        .tempdir_in(&base)?;
+    let temp = mido::mods::transaction::Staging::new(&base)?;
     let mut copy = CopyPack {
         out: temp.path(),
         seen: BTreeMap::new(),
@@ -356,12 +353,7 @@ pub fn stage(
         return Err("Choose a named texture pack".into());
     }
     let mut entry = Entry {
-        directory: temp
-            .path()
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
+        directory: temp.pack_name(),
         name,
         digest,
         bytes: copy.bytes,

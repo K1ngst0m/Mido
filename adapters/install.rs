@@ -221,7 +221,7 @@ impl<'a> Update<'a> {
         let directory = format!("{:x}", hash.finalize());
         let target = packages.join(&directory);
         file.rewind()?;
-        let tmp = tempfile::tempdir_in(&packages)?;
+        let tmp = mido::mods::transaction::Staging::new(&packages)?;
         let content = unpack(file, tmp.path())?;
         let manifest: Manifest = toml::from_str(&fs::read_to_string(content.join("mod.toml"))?)?;
         check_manifest(&manifest)?;
@@ -232,8 +232,7 @@ impl<'a> Update<'a> {
             .map_err(|e| format!("{}: {e}", manifest.id))?;
         if !target.try_exists()? {
             fs::write(content.join(MARKER), &directory)?;
-            fs::rename(&content, &target)?;
-            self.batch.created(target.clone(), directory.clone())?;
+            self.batch.promote(&content, &target, directory.clone())?;
         } else if !target.symlink_metadata()?.is_dir()
             || fs::read(target.join("mod.toml"))? != fs::read(content.join("mod.toml"))?
         {
