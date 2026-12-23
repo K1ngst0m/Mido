@@ -41,6 +41,8 @@ pub struct Playback {
     pub work: Duration,
     pub measured: (u128, u128),
     pub last_present: Option<Instant>,
+    pub(crate) previous_present: Option<Instant>,
+    pub(crate) extra_measured: (u128, u128),
     pub films: u64,
     pub movie: bool,
     pub lead: Duration,
@@ -55,6 +57,22 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// Extra drift-correction pictures share a guest tick but have their own
+    /// SDL submit and completion. Leave the primary picture's timings intact.
+    pub fn record_present(&mut self, ready: Instant, submit: Instant, done: Instant) {
+        let work_start = self.started.or(self.last_present).unwrap_or(ready);
+        let elapsed = (
+            ready.duration_since(work_start).as_micros(),
+            done.duration_since(submit).as_micros(),
+        );
+        if self.started.is_some() {
+            self.measured = elapsed;
+        } else {
+            self.extra_measured = elapsed;
+        }
+        self.previous_present = self.last_present.replace(done);
+    }
+
     pub fn suspend(&mut self) {
         // Keep cumulative counters and device format across a host pause.
         self.playing = false;
