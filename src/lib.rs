@@ -1,6 +1,7 @@
 //! SMT IV series engine shared by the IV and Apocalypse frontends.
 pub mod art;
 pub mod i18n;
+pub mod metrics;
 pub mod mods;
 pub mod pacing;
 pub mod presenter;

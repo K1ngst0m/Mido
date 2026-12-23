@@ -40,6 +40,7 @@ pub struct Playback {
     pub started: Option<Instant>,
     pub work: Duration,
     pub measured: (u128, u128),
+    pub last_present: Option<Instant>,
     pub films: u64,
     pub movie: bool,
     pub lead: Duration,
