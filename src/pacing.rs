@@ -1,7 +1,10 @@
 //! Timing on the guest, SDL audio and display clocks.
 //! The frontend chooses the reserve floor and interpolation policy.
 use crate::Result;
-use sdl3::{audio::AudioStreamOwner, render::WindowCanvas};
+use sdl3::{
+    audio::{AudioFormat, AudioSpec, AudioStreamOwner},
+    render::WindowCanvas,
+};
 use std::time::{Duration, Instant};
 use zakuro_core::{kernel::thread::CPU_CLOCK_HZ, AUDIO_SAMPLE_RATE, CYCLES_PER_FRAME};
 
@@ -57,6 +60,92 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// SDL reports a device callback in output frames and a queued
+    /// stream in input bytes. Both games budget in guest stereo frames.
+    pub fn open_audio(&mut self, sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
+        let hz = AUDIO_SAMPLE_RATE.round() as i32;
+        let spec = AudioSpec {
+            freq: Some(hz),
+            channels: Some(2),
+            format: Some(AudioFormat::s16_sys()),
+        };
+        let audio = sdl.audio()?;
+        let device = audio.open_playback_device(&spec)?;
+        if let Ok((actual, Some(frames))) = device.format() {
+            self.callback_frames = actual.freq.map_or(0, |hz| callback_frames(hz, frames));
+            log::debug!("Playback device {actual:?}, {frames} frames per callback");
+        }
+        let stream = device.open_device_stream(Some(&spec))?;
+        stream.pause()?;
+        println!(
+            "audio_driver={} source_hz={hz} prebuffer_samples={} callback_samples={}",
+            audio.current_audio_driver(),
+            self.target(),
+            self.callback_frames
+        );
+        log::debug!("Playback stream input/output: {:?}", stream.get_format());
+        Ok(stream)
+    }
+
+    fn observe_queue(&mut self, frames: usize, speed: f32, extra: usize) -> usize {
+        let queued = ((frames as f32 / speed) as usize).saturating_sub(extra);
+        self.low = self.playing && queued < PREBUFFER / 2;
+        self.reserve = self
+            .playing
+            .then(|| Duration::from_secs_f64(queued as f64 / AUDIO_SAMPLE_RATE as f64));
+        queued
+    }
+
+    /// Count only real underflows. A resampler can hold a few input
+    /// samples even after the last playable output byte has been consumed.
+    fn depleted(&self, queued: usize) -> bool {
+        self.playing && queued < PREBUFFER && self.available == 0
+    }
+
+    /// Returns the number of source stereo frames accepted. Fast-forward
+    /// speeds and any additional reserve are chosen by the game adapter.
+    pub fn push_audio(
+        &mut self,
+        stream: &AudioStreamOwner,
+        samples: &[[i16; 2]],
+        speed: f32,
+        extra: usize,
+        measure: bool,
+    ) -> Result<u64> {
+        self.available = -1;
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let frames = stream.queued_bytes()? as usize / STEREO_BYTES;
+        let queued = self.observe_queue(frames, speed, extra);
+        if measure || self.playing && queued < PREBUFFER {
+            self.available = stream.available_bytes()?;
+        }
+        if self.depleted(queued) {
+            self.starved += 1;
+            log::debug!("Playback starved with {frames} input frames, no playable output");
+            stream.pause()?;
+            self.playing = false;
+        }
+        if self.playing {
+            let ratio = self.ratio(queued);
+            self.ratio_ppm = ((ratio - 1.) * 1e6).round() as i32;
+            set_frequency(stream, speed * ratio)?;
+        }
+        let accepted = if queued < MAX_BUFFER {
+            stream.put_data_i16(samples.as_flattened())?;
+            samples.len()
+        } else {
+            self.discarded += samples.len() as u64;
+            0
+        };
+        if !self.playing && queued + (accepted as f32 / speed) as usize >= self.target() {
+            stream.resume()?;
+            self.playing = true;
+        }
+        Ok(accepted as u64)
+    }
+
     /// Extra drift-correction pictures share a guest tick but have their own
     /// SDL submit and completion. Leave the primary picture's timings intact.
     pub fn record_present(&mut self, ready: Instant, submit: Instant, done: Instant) {
@@ -274,7 +363,8 @@ pub fn steam_deck() -> bool {
     cfg!(target_os = "linux")
         && std::fs::read_to_string("/sys/class/dmi/id/product_name")
             .is_ok_and(|s| matches!(s.trim(), "Jupiter" | "Galileo"))
-        && std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|s| s.trim() == "Valve")
+        && std::fs::read_to_string("/sys/class/dmi/id/sys_vendor")
+            .is_ok_and(|s| s.trim() == "Valve")
 }
 
 impl Cadence {
@@ -658,6 +748,43 @@ mod tests {
         assert!(p.ratio(PREBUFFER) < 1.);
         p.callback_frames = callback_frames(44100, 4096);
         assert_eq!(p.target(), (AUDIO_SAMPLE_RATE * 0.080) as usize);
+    }
+
+    #[test]
+    fn reserve_tracks_consumption_and_excludes_fast_forward_headroom() {
+        for (speed, extra) in [(1., 0), (1.5, PREBUFFER), (2., 0), (3., PREBUFFER)] {
+            let mut playback = Playback {
+                playing: true,
+                ..Default::default()
+            };
+            let source = ((PREBUFFER + extra) as f32 * speed) as usize;
+            assert_eq!(playback.observe_queue(source, speed, extra), PREBUFFER);
+            assert_eq!(
+                playback.reserve,
+                Some(Duration::from_secs_f64(
+                    PREBUFFER as f64 / AUDIO_SAMPLE_RATE as f64
+                ))
+            );
+            assert!(!playback.low);
+            assert_eq!(
+                playback.observe_queue(1, speed, extra),
+                usize::from(speed == 1.)
+            );
+            assert!(playback.low);
+        }
+    }
+
+    #[test]
+    fn an_empty_resampler_is_not_an_underrun_at_startup_or_after_pause() {
+        let mut playback = Playback::default();
+        assert!(!playback.depleted(0));
+        playback.playing = true;
+        playback.available = 8;
+        assert!(!playback.depleted(2));
+        playback.available = 0;
+        assert!(playback.depleted(2));
+        playback.suspend();
+        assert!(!playback.depleted(0));
     }
 
     #[test]
