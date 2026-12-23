@@ -60,6 +60,10 @@ enum Panel {
     Reading(Reader),
     Included,
     Remove(usize),
+    Order {
+        offset: usize,
+        from: Option<usize>,
+    },
     Review(Edit),
 }
 
@@ -73,7 +77,7 @@ pub enum PackageAction {
 }
 
 impl Selection {
-    fn ids(&self) -> Vec<&str> {
+    fn original_ids(&self) -> Vec<&str> {
         self.packages
             .iter()
             .map(String::as_str)
@@ -84,6 +88,123 @@ impl Selection {
                     .map(|e| e.id.as_str()),
             )
             .collect()
+    }
+
+    // The manually maintained profile is always first. Leave both the
+    // loaded catalog and the on-disk comparison key intact until Apply.
+    fn manual_count(&self) -> usize {
+        self.packages.len() - self.catalog.packages.len()
+    }
+
+    fn sort_managed<T>(&self, records: &mut [T], id: impl Fn(&T) -> &str) {
+        if !self.order.is_empty() {
+            let ranks: BTreeMap<_, _> = self
+                .order
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.as_str(), i))
+                .collect();
+            // Keep subsequent additions at the end, in installation order.
+            records.sort_by_key(|p| ranks.get(id(p)).copied().unwrap_or(usize::MAX));
+        }
+    }
+
+    fn ids(&self) -> Vec<&str> {
+        let mut ids = self.original_ids();
+        self.sort_managed(&mut ids[self.manual_count()..], |id| *id);
+        ids
+    }
+
+    fn removing(&self, id: &str) -> bool {
+        self.edits.iter().any(|e| e.file.is_none() && e.id == id)
+    }
+
+    fn movable(&self) -> Vec<&str> {
+        self.ids()
+            .into_iter()
+            .skip(self.manual_count())
+            .filter(|id| !self.removing(id))
+            .collect()
+    }
+
+    fn normalize_order(&mut self) {
+        if !self.order.is_empty() && self.ids() == self.original_ids() {
+            self.order.clear();
+        }
+    }
+
+    fn order_command(
+        &mut self,
+        offset: usize,
+        from: Option<usize>,
+        row: usize,
+        back: bool,
+    ) -> usize {
+        if back {
+            if let Some(i) = from {
+                self.panel = Panel::Order {
+                    offset: i / PAGE * PAGE,
+                    from: None,
+                };
+                return i % PAGE;
+            }
+            self.panel = Panel::Manage;
+            return self
+                .rows()
+                .iter()
+                .position(|r| r.0 == label::MOD_ORDER)
+                .unwrap_or(0);
+        }
+        let ids = self.movable();
+        let pos = offset + row;
+        if row >= PAGE || pos >= ids.len() {
+            let offset = if row == PAGE && offset + PAGE < ids.len() {
+                offset + PAGE
+            } else {
+                offset.saturating_sub(PAGE)
+            };
+            self.panel = Panel::Order { offset, from };
+            return 0;
+        }
+        let Some(i) = from else {
+            self.panel = Panel::Order {
+                offset,
+                from: Some(pos),
+            };
+            return row;
+        };
+        let mut moved = ids;
+        let id = moved.remove(i);
+        moved.insert(pos, id);
+        // Keep pending removals in their original slots so undoing a
+        // removal does not silently move it below a dependent package.
+        let row = self
+            .ids()
+            .into_iter()
+            .enumerate()
+            .skip(self.manual_count())
+            .filter(|(_, name)| !self.removing(name))
+            .nth(pos)
+            .unwrap()
+            .0;
+        let mut visible = moved.into_iter();
+        self.order = self
+            .ids()
+            .into_iter()
+            .skip(self.manual_count())
+            .map(|old| {
+                if self.removing(old) {
+                    old
+                } else {
+                    visible.next().unwrap()
+                }
+                .to_owned()
+            })
+            .collect();
+        self.normalize_order();
+        self.panel = Panel::List;
+        self.offset = row / PAGE * PAGE;
+        row % PAGE + 1
     }
 
     pub fn in_list(&self) -> bool {
@@ -104,6 +225,7 @@ impl Selection {
             Panel::Reading(_) => label::READING,
             Panel::Included => label::MOD_EXAMPLES,
             Panel::Remove(_) => label::MOD_DELETE,
+            Panel::Order { .. } => label::MOD_ORDER,
             Panel::Review(ref e) if e.file.is_none() => label::MOD_DELETE,
             Panel::Review(_) => label::MOD_REVIEW,
         }
@@ -116,6 +238,16 @@ impl Selection {
             Panel::Included => label::MOD_BUILTIN_HINT,
             Panel::Review(e) if e.file.is_none() => label::MOD_REMOVE_HINT,
             Panel::Remove(_) => label::MOD_REMOVE_HINT,
+            Panel::Order { from: Some(_), .. } => label::MOD_ORDER_TO,
+            Panel::Order { .. } => label::MOD_ORDER_PICK,
+            Panel::Manage
+                if self
+                    .rows()
+                    .get(row)
+                    .is_some_and(|r| r.0 == label::MOD_ORDER) =>
+            {
+                label::MOD_ORDER_PICK
+            }
             Panel::Manage | Panel::Review(_) => label::MOD_AUTOMATIC,
             Panel::List
                 if row > 0
@@ -264,6 +396,12 @@ impl Selection {
                 if !self.edits.is_empty() {
                     rows.push(row(label::MOD_UNDO));
                 }
+                if self.movable().len() >= 2 {
+                    rows.push(row(label::MOD_ORDER));
+                }
+                if !self.order.is_empty() {
+                    rows.push(row(label::MOD_ORDER_RESET));
+                }
                 rows.push(row(label::GO_BACK));
                 rows
             }
@@ -274,6 +412,28 @@ impl Selection {
             }
             Panel::Files(browser) => browser.rows(),
             Panel::Reading(_) => vec![row(label::CANCEL)],
+            Panel::Order { offset, from } => {
+                let ids = self.movable();
+                let mut rows = ids
+                    .iter()
+                    .enumerate()
+                    .skip(*offset)
+                    .take(PAGE)
+                    .map(|(i, id)| {
+                        (
+                            format!("{}.  {id}", i + 1),
+                            if *from == Some(i) {
+                                label::MOVE.into()
+                            } else {
+                                String::new()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Self::pages(&mut rows, *offset, ids.len());
+                rows.push(row(label::GO_BACK));
+                rows
+            }
             Panel::Remove(offset) => {
                 let mut rows = self
                     .catalog
@@ -521,9 +681,24 @@ impl Selection {
                 label::PACK_ZIP => return Ok(Picker),
                 label::MOD_EXAMPLES => self.panel = Panel::Included,
                 label::MOD_DELETE => self.panel = Panel::Remove(0),
+                label::MOD_ORDER => {
+                    self.panel = Panel::Order {
+                        offset: 0,
+                        from: None,
+                    }
+                }
+                label::MOD_ORDER_RESET => {
+                    self.order.clear();
+                    self.panel = Panel::List;
+                    self.offset = 0;
+                }
                 label::MOD_UNDO => {
                     if let Some(edit) = self.edits.pop() {
                         self.restore_choice(&edit.id);
+                        if !self.packages.contains(&edit.id) {
+                            self.order.retain(|id| id != &edit.id);
+                            self.normalize_order();
+                        }
                     }
                     self.panel = Panel::List;
                     self.offset = 0;
@@ -548,7 +723,11 @@ impl Selection {
                 let manifest = toml::from_str(example_manifest(label)?)?;
                 return self.preview(manifest, Source::Included(label.into()));
             }
-            Panel::Remove(offset) if label != label::GO_BACK => {
+            Panel::Order { offset, from } => {
+                let (offset, from) = (*offset, *from);
+                focus = self.order_command(offset, from, row, back || row + 1 == rows.len());
+            }
+            Panel::Remove(offset) if !back && row + 1 < rows.len() => {
                 if row < PAGE && *offset + row < self.catalog.packages.len() {
                     let p = &self.catalog.packages[*offset + row];
                     self.panel = Panel::Review(Edit {

@@ -106,11 +106,15 @@ catalog! {
     MOD_BROWSE_HINT => "Select a folder to browse local files.", "フォルダーを選択してください。", "选择文件夹查看本机文件。";
     MOD_USE_FOLDER => "Use this folder", "このフォルダーを使用", "使用此文件夹";
     MOD_EMPTY => "No mod files here. Go back to choose another folder.", "ファイルがありません。別のフォルダーを選択してください。", "没有可用的模组文件，请返回选择其他文件夹。";
-    MOD_MANAGE => "Install, update or remove", "追加・更新・削除", "安装、更新或卸载";
+    MOD_MANAGE => "Manage mods", "MODの管理", "管理模组";
     MOD_EXAMPLES => "Included mods", "付属のMOD", "内置模组";
     MOD_CONFLICT => "Mod conflict", "MODの競合", "模组冲突";
     MOD_DISABLE_ONE => "Turn one off and retry", "片方を無効にして再試行", "关闭其中一个再重试";
     MOD_DEPENDENCY => "Required mod first", "必要なMODを先に有効に", "先启用所需模组";
+    MOD_ORDER => "Change load order", "読み込み順の変更", "调整加载顺序";
+    MOD_ORDER_PICK => "Choose a mod to move. Load required mods first.", "移動するMODを選択。必要なMODは先に読み込みます。", "选择要移动的模组，依赖的模组应排在前面。";
+    MOD_ORDER_TO => "Choose its new position. Go back to cancel the move.", "移動先を選択。戻ると移動を取り消します。", "选择移动到的位置，返回可取消移动。";
+    MOD_ORDER_RESET => "Reset load order", "読み込み順を戻す", "恢复加载顺序";
     MOD_CHECK_ORDER => "Check load order", "読み込み順を確認", "检查加载顺序";
     MOD_UPDATE => "Update", "更新", "更新";
     MOD_DELETE => "Uninstall mod", "MODを削除", "卸载模组";

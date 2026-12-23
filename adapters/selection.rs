@@ -18,6 +18,7 @@ pub struct Selection {
     managed: bool,
     panel: Panel,
     edits: Vec<Edit>,
+    order: Vec<String>,
     loaded: Option<BTreeSet<String>>,
     versions: BTreeMap<String, String>,
     original: Choices,
@@ -60,6 +61,7 @@ impl Selection {
             catalog: catalog.clone(),
             panel: Panel::default(),
             edits: vec![],
+            order: vec![],
             loaded: None,
             versions: catalog
                 .packages
@@ -117,7 +119,9 @@ impl Selection {
         !self.packages.is_empty() || !self.edits.is_empty()
     }
     pub fn changed(&self) -> bool {
-        !self.edits.is_empty() || self.original.disabled != self.staged.disabled
+        !self.order.is_empty()
+            || !self.edits.is_empty()
+            || self.original.disabled != self.staged.disabled
     }
     pub fn summary(&self) -> String {
         if self.failure.is_some() {
@@ -143,6 +147,7 @@ impl Selection {
         self.offset = 0;
         self.staged = self.original.clone();
         self.edits.clear();
+        self.order.clear();
         self.panel = Panel::List;
     }
     pub(super) fn filter(&self, plan: &mut Profile) {
@@ -154,7 +159,7 @@ impl Selection {
         let source = options.profile.as_deref().unwrap_or(&source);
         self.check(&Self::reload(&options.data, source)?)?;
         let mut batch = Batch::default();
-        if self.edits.is_empty() {
+        if self.edits.is_empty() && self.order.is_empty() {
             Active::verify_plan(options, &self.catalog, Some(self))?;
         } else {
             if !self.managed || options.safe_mode || options.profile.is_some() {
@@ -178,6 +183,7 @@ impl Selection {
                     update.next.packages.retain(|p| p.id != edit.id);
                 }
             }
+            self.sort_managed(&mut update.next.packages, |p| &p.id);
             update.publish(Some(options), Some(self))?;
         }
         self.save(&mut batch)?;
@@ -268,5 +274,102 @@ mod tests {
         selection.reset();
         assert!(!selection.changed());
         assert_eq!(selection.summary(), "17 / 17");
+    }
+
+    fn press(s: &mut Selection, row: usize) -> usize {
+        let PackageAction::Focus(i) = s.command(Path::new("."), row, false, true).unwrap() else {
+            panic!("unexpected action")
+        };
+        i
+    }
+
+    fn manage(s: &mut Selection, label: &str) {
+        s.manage();
+        let row = s.rows().iter().position(|r| r.0 == label).unwrap();
+        press(s, row);
+    }
+
+    fn sample() -> Selection {
+        let mut s = Selection {
+            managed: true,
+            packages: vec!["manual".into()],
+            ..Default::default()
+        };
+        for i in 0..9 {
+            let id = i.to_string();
+            s.catalog.packages.push(install::Package {
+                id: id.clone(),
+                version: "1".into(),
+                directory: id.clone(),
+            });
+            s.packages.push(id);
+        }
+        s
+    }
+
+    #[test]
+    fn controller_moves_across_pages_keep_manual_profile_and_flags() {
+        let mut s = sample();
+        let original = s.clone();
+        manage(&mut s, label::MOD_ORDER);
+        assert_eq!(s.rows()[0].0, "1.  0");
+        press(&mut s, 0);
+        assert_eq!(s.rows()[0].1, label::MOVE);
+        press(&mut s, PAGE);
+        assert_eq!(s.rows()[1].0, "9.  8");
+        assert!(matches!(
+            s.command(Path::new("."), 1, true, false),
+            Ok(PackageAction::Focus(0))
+        ));
+        assert_eq!(s.rows()[0].1, "");
+        assert!(!s.changed());
+        press(&mut s, 0);
+        press(&mut s, PAGE);
+        assert_eq!(press(&mut s, 1), 3);
+        assert_eq!(
+            s.ids(),
+            ["manual", "1", "2", "3", "4", "5", "6", "7", "8", "0"]
+        );
+        assert!(s.changed());
+        assert!(s.check(&original).is_ok());
+        let mut published = s.catalog.packages.clone();
+        s.sort_managed(&mut published, |p| &p.id);
+        assert!(published
+            .iter()
+            .map(|p| p.id.as_str())
+            .eq(s.ids().into_iter().skip(1)));
+        press(&mut s, 3);
+        manage(&mut s, label::MOD_ORDER_RESET);
+        assert_eq!(s.ids(), original.ids());
+        assert!(s.staged.disabled.contains("0"));
+        s.reset();
+        assert!(!s.changed());
+    }
+
+    #[test]
+    fn undo_install_does_not_reorder_other_packages() {
+        let mut s = sample();
+        s.stage_edit(Edit {
+            id: "0".into(),
+            file: None,
+            version: "1".into(),
+        });
+        s.stage_edit(Edit {
+            id: "new".into(),
+            file: Some(Source::Included("new".into())),
+            version: "1".into(),
+        });
+        manage(&mut s, label::MOD_ORDER);
+        assert_eq!(s.rows()[0].0, "1.  1");
+        press(&mut s, PAGE);
+        press(&mut s, 1);
+        press(&mut s, 2); // previous page
+        assert_eq!(press(&mut s, 0), 3);
+        assert_eq!(&s.ids()[..4], ["manual", "0", "new", "1"]);
+        manage(&mut s, label::MOD_UNDO);
+        assert_eq!(s.ids(), sample().ids());
+        assert!(s.order.is_empty() && s.changed());
+        press(&mut s, 2);
+        assert!(!s.changed());
     }
 }
