@@ -147,7 +147,7 @@ catalog! {
     IV_TURN_PACKAGES_ON_OR_OFF => "Turn packages on or off. Apply to restart.", "MODを選択し、適用して再起動します。", "选择要启用的模组，应用后重启游戏。";
     IV_CHOOSE_THE_INTERFACE_LANGUAGE_RESTART => "Choose the interface language. Restart to apply.", "表示言語を選択して再起動します。", "选择界面语言，重启后生效。";
     IV_OTHER_LANGUAGES_REQUIRE_A_MATCHING => "Other languages require a matching game text package.", "他の言語には対応する言語パックが必要です。", "其他语言需要对应的游戏文本包。";
-    IV_INSTALL_AND_MANAGE_PACKS_HERE => "Install and manage packs here. Enable HD textures separately.", "パックを管理します。HD テクスチャを有効にしてください。", "安装和管理贴图包。请另行开启高清贴图。";
+    IV_INSTALL_AND_MANAGE_PACKS_HERE => "Install and manage packs. Choose when to enable HD textures.", "パックの管理と HD 表示の設定を行います。", "安装和管理贴图包，按需启用高清贴图。";
     IV_JAPANESE_VOICES_AND_MOVIES_REQUIRE => "Japanese voices and movies require Undub.", "日本語音声とムービーには Undub が必要です。", "日语语音和动画需要 Undub。";
     IV_USE_THE_SMT_IV_HD => "Use the selected texture pack. Restart to apply changes.", "テクスチャパックを使用します。次回起動時に適用します。", "使用贴图包，下次启动时生效。";
     IV_NORMAL_CONFIRMS_WITH_CIRCLE_FLIPPED => "Normal confirms with Circle, flipped with Cross. Restart to apply.", "通常は O で決定、入れ替えは X で決定します。", "通常模式用 O 确定，交换模式用 X 确定。重启后生效。";
@@ -409,6 +409,12 @@ catalog! {
     PACK_REMOVE => "Uninstall", "削除", "卸载";
     PACK_REMOVE_ASK => "Uninstall this pack?", "このパックを削除しますか？", "卸载此贴图包？";
     PACK_REMOVE_RESTART => "Uninstall and restart", "削除して再起動", "卸载并重启";
+    PACK_INSTALL_ASK => "Install texture pack?", "テクスチャパックを追加しますか？", "安装贴图包？";
+    PACK_HD_ENABLE => "Enable HD and restart", "HD を有効にして再起動", "启用高清贴图并重启";
+    PACK_HD_KEEP => "Keep HD off and restart", "HD をオフのまま再起動", "保持高清贴图关闭并重启";
+    PACK_HD_OFF => "HD textures are off. Select Apply to review activation.", "HD は無効です。適用画面で有効にできます。", "高清贴图已关闭，可在应用时选择启用。";
+    PACK_SELECT => "Selected pack", "選択中のパック", "选中的贴图包";
+    PACK_CATEGORY_HINT => "Select a category to include or exclude it.", "項目を選んで有効・無効を切り替えます。", "选择分类可切换启用或停用。";
     PACK_PROMPT => "Install and enable?", "追加して有効にしますか？", "安装并启用贴图包？";
     PACK_UPDATE_ASK => "Replace this pack?", "このパックを更新しますか？", "更新此贴图包？";
     PACK_ZIP => "Choose ZIP", "ZIP を選択", "选择 ZIP 压缩包";

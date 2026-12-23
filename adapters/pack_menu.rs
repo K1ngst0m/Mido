@@ -23,6 +23,9 @@ pub enum Screen {
 #[derive(Default)]
 pub struct Manager {
     pub live: Live,
+    // A game may also have a global opt-in, independent of the active pack.
+    pub hd_off: bool,
+    pub confirmed_hd: bool,
     browser: Browser,
     original: Library,
     draft: Library,
@@ -52,12 +55,30 @@ impl Manager {
         }
     }
     fn reset(&mut self) {
+        self.confirmed_hd = false;
         self.picker = None;
         self.browser = Browser::default();
         self.stage = None;
         self.cancel();
         self.update = false;
         self.draft.clone_from(&self.original);
+    }
+    fn offer_hd(&self) -> bool {
+        self.hd_off
+            && self
+                .draft
+                .packs
+                .get(self.index)
+                .is_some_and(|pack| pack.enabled && pack.selected() > 0)
+    }
+    fn hd_action(&self) -> usize {
+        if self.stage.is_some() {
+            3
+        } else if self.draft != self.original {
+            2
+        } else {
+            1
+        }
     }
     pub fn heading(&self, screen: Screen) -> String {
         use Screen::*;
@@ -70,6 +91,12 @@ impl Manager {
             Detail => &self.draft.packs[self.index].name,
             Categories => t::PACK_CATEGORIES,
             Apply if self.stage.is_some() && self.update => t::PACK_UPDATE_ASK,
+            Apply
+                if self.stage.is_some()
+                    && (self.hd_off || self.draft.packs[self.index].selected() == 0) =>
+            {
+                t::PACK_INSTALL_ASK
+            }
             Apply if self.stage.is_some() => t::PACK_PROMPT,
             Apply => t::PACK_CHANGE,
             Remove => t::PACK_REMOVE_ASK,
@@ -95,11 +122,13 @@ impl Manager {
             {
                 t::MOD_EMPTY_PACK
             }
+            Categories => t::PACK_CATEGORY_HINT,
             Detail if self.changing_pack().is_some() => t::MOD_PACK_SWITCH,
+            Detail if row != 2 && self.offer_hd() => t::PACK_HD_OFF,
             Detail if row == 2 => t::PACK_PREWARM_HELP,
             Detail => t::PACK_HELP,
             Apply | Remove => t::RESTARTING_DISCARDS_UNSAVED_PROGRESS,
-            _ => t::ENTER_SELECT_F1_RESUME,
+            Reading => t::READING,
         }
     }
     pub fn summary(&self, screen: Screen) -> Option<(String, String)> {
@@ -112,14 +141,19 @@ impl Manager {
         let pack = &self.draft.packs[self.index];
         if screen == Screen::Apply {
             if let Some((from, to)) = self.changing_pack() {
-                return Some((format!("{}  {from}", t::OFF), format!("{}  {to}", t::ON)));
+                return Some((
+                    format!("{}  {from}", t::CURRENT),
+                    format!("{}  {to}", t::MOD_NEXT),
+                ));
             }
         }
         let total: usize = pack.counts.values().sum();
         let size = if pack.bytes >= 1 << 30 {
             format!("{:.2} GiB", pack.bytes as f64 / (1u64 << 30) as f64)
-        } else {
+        } else if pack.bytes >= 1 << 20 {
             format!("{:.1} MiB", pack.bytes as f64 / 1048576.)
+        } else {
+            format!("{} KiB", pack.bytes.div_ceil(1024))
         };
         let live = self.live.counts(pack);
         let right = if screen == Screen::Detail {
@@ -176,7 +210,12 @@ impl Manager {
                 let pack = &self.draft.packs[self.index];
                 let mut v = vec![
                     (
-                        t::PACK_ACTIVE.into(),
+                        if self.hd_off {
+                            t::PACK_SELECT
+                        } else {
+                            t::PACK_ACTIVE
+                        }
+                        .into(),
                         if self
                             .original
                             .packs
@@ -213,7 +252,12 @@ impl Manager {
                         },
                     ),
                     (
-                        t::APPLY_AND_RESTART.into(),
+                        if self.offer_hd() && self.draft == self.original {
+                            t::PACK_HD_ENABLE
+                        } else {
+                            t::APPLY_AND_RESTART
+                        }
+                        .into(),
                         if self.draft != self.original {
                             t::PENDING.into()
                         } else {
@@ -254,19 +298,26 @@ impl Manager {
                 rows.push(row(t::BACK));
                 rows
             }
-            Apply if self.stage.is_some() => vec![
-                row(t::GO_BACK),
-                row(t::APPLY_AND_RESTART),
-                row(t::PACK_CATEGORIES),
-            ],
-            Apply | Remove => vec![
-                row(t::GO_BACK),
-                row(if screen == Remove {
-                    t::PACK_REMOVE_RESTART
-                } else {
-                    t::APPLY_AND_RESTART
-                }),
-            ],
+            Apply => {
+                let mut actions = vec![row(t::GO_BACK)];
+                let offer = self.offer_hd();
+                if !offer || self.draft != self.original || self.stage.is_some() {
+                    actions.push(row(if offer {
+                        t::PACK_HD_KEEP
+                    } else {
+                        t::APPLY_AND_RESTART
+                    }));
+                }
+                if self.stage.is_some() {
+                    actions.push(row(t::PACK_CATEGORIES))
+                }
+                if offer {
+                    debug_assert_eq!(actions.len(), self.hd_action());
+                    actions.push(row(t::PACK_HD_ENABLE))
+                }
+                actions
+            }
+            Remove => vec![row(t::GO_BACK), row(t::PACK_REMOVE_RESTART)],
         }
     }
 }
@@ -488,7 +539,9 @@ impl Menu {
                 }
                 1 if d == Accept => self.texture_page(Categories, 0),
                 2 => tx.draft.packs[i].prewarm ^= true,
-                3 if d == Accept && tx.original != tx.draft => self.texture_page(Apply, 0),
+                3 if d == Accept && (tx.original != tx.draft || tx.offer_hd()) => {
+                    self.texture_page(Apply, 0)
+                }
                 4 if d == Accept => {
                     if tx.original != tx.draft {
                         self.notice = t::PACK_PENDING.into();
@@ -514,13 +567,16 @@ impl Menu {
                     }
                 }
             }
-            Apply if d == Accept && row == 2 => self.texture_page(Categories, 0),
+            Apply if d == Accept && row == 2 && tx.stage.is_some() => {
+                self.texture_page(Categories, 0)
+            }
             Apply | Remove if d == Accept => {
                 if row == 0 {
                     self.texture_back(s);
                     return false;
                 }
 
+                tx.confirmed_hd = s == Apply && tx.offer_hd() && row == tx.hd_action();
                 if s == Remove {
                     tx.draft = tx.original.clone();
                     tx.draft.packs.remove(i);
