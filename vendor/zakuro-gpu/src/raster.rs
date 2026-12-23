@@ -1471,7 +1471,7 @@ impl Resources {
     /// do draws hand their vertex work to other threads (see Gpu::scout), on the host's GPU while the CPU shades
     pub(crate) fn hands_out(&self) -> bool {
         #[cfg(feature = "vulkan")]
-        return shading_ahead() && self.hardware.as_ref().is_some_and(|hardware| !hardware.shades());
+        return shading_ahead() && self.hardware.as_ref().is_some_and(|hardware| hardware.cpu_ahead());
         #[cfg(not(feature = "vulkan"))]
         false
     }
@@ -2812,6 +2812,10 @@ pub fn draw<M: GpuMemory>(
         return 0;
     }
 
+    #[cfg(feature = "vulkan")]
+    if let Some(hardware) = resources.hardware.as_mut() {
+        hardware.see_mesh(vertex_count as usize);
+    }
     // the vertex work another thread did, when the walk ahead saw the draw as it is
     if let Some(handed) = handed.filter(|handed| handed.holds(registers, vertex_shader, geometry_shader, fixed_attributes, memory.writes())) {
         match handed.take() {
@@ -2853,7 +2857,7 @@ pub fn draw<M: GpuMemory>(
     );
     // the GPU decodes the arrays itself when it shades the draw, from the first vertex the draw uses to the last
     #[cfg(feature = "vulkan")]
-    if resources.hardware.as_ref().is_some_and(|hardware| hardware.shades()) && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
+    if resources.hardware.as_ref().is_some_and(|hardware| hardware.shade_mesh(vertex_count as usize, true)) && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
         let index_short = registers[REG_INDEX_ARRAY] & 0x8000_0000 != 0;
         let first_vertex = registers[REG_VERTEX_OFFSET];
         let (first, span) = if indexed {
@@ -3195,7 +3199,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             Vertices::Raw { vertex_shader, raw, order } => Some((vertex_shader, hardware::Inputs::Raw(raw), None, Some(order))),
             Vertices::Shaded(_) | Vertices::Prepared(_) => None,
         };
-        let unshaded = unshaded.filter(|_| hardware.shades() && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2);
+        let unshaded = unshaded.filter(|(_, _, _, raw)| hardware.shade_mesh(vertex_count as usize, raw.is_some()) && whole && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2);
         if let Some(((unit, inputs, order, raw), blend_func)) = unshaded.zip(fixed_blend) {
             // GPUREG_PRIMITIVE_CONFIG bits 9 to 8, 0 = triangle list, 1 = strip, 2 = fan,
             // 3 = whatever the geometry shader emitted, which is a list

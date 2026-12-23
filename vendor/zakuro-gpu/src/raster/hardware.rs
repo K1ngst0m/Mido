@@ -1749,6 +1749,58 @@ fn compile_pipeline(
         .map_err(|(_, error)| format!("could not create a pipeline, {error}"))
 }
 
+/// Large indexed draws can amortize vertex fetches on the Deck APU. Keep CPU
+/// lookahead during scene changes and while a pipeline is being compiled.
+/// The window spans the small HUD and transfer batches between mesh draws.
+struct MeshWindow {
+    min_vertices: usize,
+    remaining: u8,
+    seen: bool,
+}
+
+impl MeshWindow {
+    fn new(min_vertices: usize) -> Self {
+        Self { min_vertices, remaining: 0, seen: false }
+    }
+
+    fn observe(&mut self, count: usize) {
+        self.seen |= count >= self.min_vertices;
+    }
+
+    fn finish_batch(&mut self) {
+        self.remaining = if std::mem::take(&mut self.seen) { 12 } else { self.remaining.saturating_sub(1) };
+    }
+
+    fn ready(&self, outstanding: usize) -> bool {
+        self.remaining != 0 && outstanding == 0
+    }
+
+    fn eligible(&self, count: usize, raw: bool, outstanding: usize) -> bool {
+        raw && count >= self.min_vertices && self.ready(outstanding)
+    }
+}
+
+fn vertex_mode(properties: &vk::PhysicalDeviceProperties) -> (bool, Option<MeshWindow>) {
+    let integrated = properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU;
+    let set = |key| std::env::var_os(key).is_some();
+    if set("ZAKURO_CPU_SHADERS") {
+        return (false, None);
+    }
+    if set("ZAKURO_GPU_SHADERS") {
+        return (true, None);
+    }
+    if set("ZAKURO_INTERPRET_SHADERS") || set("ZAKURO_GENERIC_SHADERS") {
+        return (!integrated, None);
+    }
+    let deck = cfg!(target_os = "linux") && integrated && properties.vendor_id == 0x1002
+        && matches!(properties.device_id, 0x1435 | 0x163f);
+    let threshold = std::env::var("ZAKURO_MESH_MIN").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0);
+    match threshold.or_else(|| deck.then_some(1024)) {
+        Some(n) => (true, Some(MeshWindow::new(n))),
+        None => (!integrated, None),
+    }
+}
+
 pub struct Hardware {
     display: display::Display,
     layered: bool,
@@ -1781,6 +1833,7 @@ pub struct Hardware {
     shade_shader: vk::ShaderModule,
     /// do draws go to shade_shader
     shades: bool,
+    meshes: Option<MeshWindow>,
     /// do programs get translated instead of interpreted
     translates: bool,
     /// what a surface's memory was read into last, the next read's buffer
@@ -2075,6 +2128,10 @@ impl Hardware {
             );
             let blend_state = dynamic.blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
+            let (shades, meshes) = vertex_mode(&properties);
+            if let Some(window) = &meshes {
+                log::info!("translated vertex shading on {name} for meshes of {} vertices or more", window.min_vertices);
+            }
             let mut hardware = Hardware {
                 ring: unmade(),
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
@@ -2097,16 +2154,8 @@ impl Hardware {
                 fragment_shader,
                 depth_fragment_shader,
                 shade_shader,
-                // shading on the CPU instead, to tell the two apart
-                // an integrated GPU does worse at it than the CPU,
-                // its draws read each vertex's inputs and uniforms out of storage buffers, one load after another
-                // ZAKURO_GPU_SHADERS=1 makes it shade anyway
-                shades: match (std::env::var_os("ZAKURO_CPU_SHADERS"), std::env::var_os("ZAKURO_GPU_SHADERS")) {
-                    (Some(_), _) => false,
-                    (None, Some(_)) => true,
-                    (None, None) => properties.device_type != vk::PhysicalDeviceType::INTEGRATED_GPU,
-                },
-                // interpreting them all instead, to tell the two apart
+                shades,
+                meshes,
                 translates: std::env::var_os("ZAKURO_INTERPRET_SHADERS").is_none(),
                 scratch: Vec::new(),
                 translated: QuickMap::default(),
@@ -2262,7 +2311,7 @@ impl Hardware {
     /// same fallback pipeline even when all blend state is dynamic.
     pub(crate) fn warm_generic(&mut self, layered: bool) {
         if self.dynamic.blend && !self.waits {
-            for key in generic_keys(self.shades, layered) {
+            for key in generic_keys(self.shades && self.meshes.is_none(), layered) {
                 if self.compiler.asked.insert(key) {
                     let module = self.vertex_module(key.vertex);
                     self.compiler.send_generic(Job::Compile(key, module));
@@ -2279,6 +2328,20 @@ impl Hardware {
     /// does it run vertex shaders
     pub(crate) fn shades(&self) -> bool {
         self.shades
+    }
+
+    pub(crate) fn cpu_ahead(&self) -> bool {
+        !self.shades || self.meshes.as_ref().is_some_and(|window| !window.ready(self.compiler.outstanding))
+    }
+
+    pub(crate) fn see_mesh(&mut self, count: usize) {
+        if let Some(window) = &mut self.meshes {
+            window.observe(count);
+        }
+    }
+
+    pub(crate) fn shade_mesh(&self, count: usize, raw: bool) -> bool {
+        self.shades && self.meshes.as_ref().is_none_or(|window| window.eligible(count, raw, self.compiler.outstanding))
     }
 
     /// how many times the console's res it draws at
@@ -3493,42 +3556,47 @@ impl Hardware {
     /// the interpreter's w/ the same fragment stages when there's one, otherwise the generic fragment shader's,
     /// made right away once per blend function and such
     /// a program still being translated doesn't get its interpreted pipeline asked for, it wouldn't be used for long
-    fn pipeline_for(&mut self, key: PipelineKey, translating: bool) -> Result<(vk::Pipeline, VertexStage), String> {
+    fn pipeline_for(&mut self, key: PipelineKey, translating: bool) -> Result<Option<(vk::Pipeline, VertexStage)>, String> {
+        // A miss for a hybrid draw means CPU placement, never a synchronous
+        // compile of an interpreter pipeline that cannot be used.
         let vertex = match key.vertex {
             VertexStage::Placed => VertexStage::Placed,
             _ => VertexStage::Interpreted,
         };
         let generic = PipelineKey { vertex, fragment: generic(&key.fragment), ..key };
         if self.generic {
-            return Ok((self.pipeline(generic)?, generic.vertex));
+            return Ok(Some((self.pipeline(generic)?, generic.vertex)));
         }
         if let Some((last, pipeline)) = self.last_pipeline {
             if last == key {
-                return Ok((pipeline, key.vertex));
+                return Ok(Some((pipeline, key.vertex)));
             }
         }
         if let Some(&pipeline) = self.pipelines.get(&key) {
             self.last_pipeline = Some((key, pipeline));
-            return Ok((pipeline, key.vertex));
+            return Ok(Some((pipeline, key.vertex)));
         }
         if !translating && self.compiler.asked.insert(key) {
             if let Some(pipeline) = self.cached(key) {
-                return Ok((pipeline, key.vertex));
+                return Ok(Some((pipeline, key.vertex)));
             }
             // made right here when waiting for it
             self.hand(Job::Compile(key, self.vertex_module(key.vertex)));
             if let Some(&pipeline) = self.pipelines.get(&key) {
-                return Ok((pipeline, key.vertex));
+                return Ok(Some((pipeline, key.vertex)));
             }
+        }
+        if self.meshes.is_some() && vertex == VertexStage::Interpreted {
+            return Ok(None);
         }
         // meanwhile, or for good when the driver turned it down
         if let VertexStage::Translated(_) = key.vertex {
             let interpreted = PipelineKey { vertex: VertexStage::Interpreted, ..key };
             if self.waits || self.pipelines.contains_key(&interpreted) {
-                return Ok((self.pipeline(interpreted)?, interpreted.vertex));
+                return Ok(Some((self.pipeline(interpreted)?, interpreted.vertex)));
             }
         }
-        Ok((self.pipeline(generic)?, generic.vertex))
+        Ok(Some((self.pipeline(generic)?, generic.vertex)))
     }
 
     /// raster.frag leaving depth to the rasterizer, and working it out
@@ -3792,13 +3860,15 @@ impl Hardware {
             return (VertexStage::Interpreted, false);
         }
         let unit = shading.unit;
-        let mut key = (unit.fingerprint(), unit.entry_point, shading.semantics, Some(unit.bool_uniforms));
+        // Avoid compiling a pipeline per combination of flags on a shared APU.
+        let flags = self.meshes.is_none().then_some(unit.bool_uniforms);
+        let mut key = (unit.fingerprint(), unit.entry_point, shading.semantics, flags);
         let translation = match self.last_translation {
             Some((last, translation)) if last == key => translation,
             _ => {
                 // Limit the number of pipelines a program with rapidly changing
                 // flags can request. Subsequent combinations share dynamic GLSL.
-                if !self.translated.contains_key(&key) {
+                if key.3.is_some() && !self.translated.contains_key(&key) {
                     let count = self.variants.entry((key.0, key.1)).or_default();
                     if *count < 32 {
                         *count += 1;
@@ -4187,6 +4257,9 @@ impl Hardware {
             Geometry::Shaded(shading) => self.vertex_stage(shading),
             Geometry::Placed { .. } => (VertexStage::Placed, false),
         };
+        if self.meshes.is_some() && vertex == VertexStage::Interpreted {
+            return Ok(false);
+        }
         let r = draw.registers;
         let depth_map = draw.depth_map;
         let enabled = draw.textures.iter().enumerate().fold(0, |mask, (unit, t)| mask | ((t.is_some() as u32) << unit));
@@ -4251,12 +4324,14 @@ impl Hardware {
             vertex,
             fragment,
         };
-        let (mut pipeline, mut selected) = self.pipeline_for(key, translating)?;
+        let Some((mut pipeline, mut selected)) = self.pipeline_for(key, translating)? else {
+            return Ok(false);
+        };
         // A model preview may use the same vertex program as the next
         // area but with different flags, lighting and texture stages.
         // Compile one variant that reads those flags at draw time and
         // use it until the specialized pipelines are available.
-        if self.next_phase.is_some() && !self.generic && self.translates && !self.waits {
+        if self.next_phase.is_some() && self.meshes.is_none() && !self.generic && self.translates && !self.waits {
             if let Geometry::Shaded(g) = &draw.geometry {
                 if g.primitives.count() >= 128 {
                     let program = (g.unit.fingerprint(), g.unit.entry_point, g.semantics, None);
@@ -6000,6 +6075,9 @@ impl Hardware {
         self.programs.clear();
         self.uniforms.at = None;
         self.shading.at = None;
+        if let Some(window) = &mut self.meshes {
+            window.finish_batch();
+        }
         self.batch += 1;
 
         // textures nobody drew w/ for a while go, long after the GPU last used them
@@ -6806,6 +6884,29 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_shading_keeps_cpu_lookahead_for_startup_and_compilation() {
+        let mut window = MeshWindow::new(1024);
+        window.observe(1023);
+        window.finish_batch();
+        assert!(!window.ready(0));
+        window.observe(1024);
+        window.observe(4);
+        assert!(!window.ready(0));
+        window.finish_batch();
+        assert!(!window.eligible(4096, true, 1));
+        assert!(!window.eligible(1023, true, 0));
+        assert!(!window.eligible(1024, false, 0));
+        assert!(window.eligible(1024, true, 0));
+        for _ in 0..11 {
+            window.finish_batch();
+        }
+        assert!(window.ready(0));
+        window.finish_batch();
+        window.finish_batch();
+        assert!(!window.ready(0));
+    }
 
     #[test]
     fn pipeline_caches_are_per_device_and_accept_a_compatible_legacy_header() {
