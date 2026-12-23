@@ -58,7 +58,7 @@ const HOT: u64 = 4096;
 #[repr(C, align(16))]
 pub(super) struct Context {
     inputs: [[[f32; LANES]; 4]; INPUT_REGISTERS],
-    outputs: [[[f32; LANES]; 4]; OUTPUT_REGISTERS],
+    pub(super) outputs: [[[f32; LANES]; 4]; OUTPUT_REGISTERS],
     /// what the helpers take and give back
     scratch: [[f32; LANES]; 4],
     /// what a uniform past the last reads
@@ -376,17 +376,32 @@ pub(super) fn run_vertices(
     outputs: &mut [[Vec4; OUTPUT_REGISTERS]],
     mut fallback: impl FnMut(&[[Vec4; INPUT_REGISTERS]], &mut [[Vec4; OUTPUT_REGISTERS]]),
 ) {
+    let mut chunks = outputs.chunks_mut(LANES);
+    vertex_batches(compiled, unit, program, inputs, |inputs, shaded| {
+        let dst = chunks.next().unwrap();
+        match shaded {
+            Some(context) => context.drain(program.outputs, dst),
+            None => fallback(inputs, dst),
+        }
+    });
+}
+
+/// A masked branch that cannot be handled in parallel falls back for just those lanes.
+pub(super) fn vertex_batches(
+    compiled: &Compiled,
+    unit: &ShaderUnit,
+    program: &Program,
+    inputs: &[[Vec4; INPUT_REGISTERS]],
+    mut batch: impl FnMut(&[[Vec4; INPUT_REGISTERS]], Option<&Context>),
+) {
     let mut context = Context::new(unit);
     let (mut runs, mut returned) = (0, 0);
-    for (inputs, outputs) in inputs.chunks(LANES).zip(outputs.chunks_mut(LANES)) {
+    for inputs in inputs.chunks(LANES) {
         context.fill(program.inputs, inputs);
         runs += 1;
-        if compiled.run(&mut context) {
-            context.drain(program.outputs, outputs);
-        } else {
-            returned += 1;
-            fallback(inputs, outputs);
-        }
+        let ok = compiled.run(&mut context);
+        returned += u64::from(!ok);
+        batch(inputs, ok.then_some(&context));
     }
     compiled.counted(runs, returned);
 }

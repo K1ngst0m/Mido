@@ -664,11 +664,11 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
     };
     // tracing NaNs is the interpreter's job
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
-    let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
-    let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
     // the program compiled, the batches it gives back get shaded the way below
     #[cfg(feature = "jit")]
     if let Some(compiled) = unit.decoded.as_ref().filter(|_| !trace_nan).and_then(|program| jit::compiled(unit, program)) {
+        let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
+        let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
         let mut uniforms = None;
         jit::run_vertices(&compiled, unit, program, inputs, &mut outputs, |inputs, outputs| {
             let uniforms = uniforms.get_or_insert_with(|| batch::Uniforms::new(unit));
@@ -676,6 +676,17 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
         });
         return outputs;
     }
+    interpret_vertices(unit, program, inputs, trace_nan)
+}
+
+fn interpret_vertices(
+    unit: &ShaderUnit,
+    program: &Program,
+    inputs: &[[Vec4; INPUT_REGISTERS]],
+    trace_nan: bool,
+) -> Vec<[Vec4; OUTPUT_REGISTERS]> {
+    let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
+    let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
     let mut state = ShaderState::new();
     let uniforms = batch::Uniforms::new(unit);
     for (inputs, outputs) in inputs.chunks(batch::LANES).zip(outputs.chunks_mut(batch::LANES)) {
@@ -690,6 +701,53 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
         }
     }
     outputs
+}
+
+/// Project four lanes directly from component rows, avoiding an intermediate
+/// buffer of 16 output registers per vertex. The interpreter still uses a
+/// row per vertex, including single groups returned by the compiled program.
+#[cfg(feature = "jit")]
+pub(crate) fn project<T>(
+    unit: &ShaderUnit,
+    inputs: &[[Vec4; INPUT_REGISTERS]],
+    columns: impl Fn(&[[[f32; 4]; 4]; OUTPUT_REGISTERS], usize, &mut Vec<T>),
+    single: impl Fn(&[Vec4; OUTPUT_REGISTERS]) -> T,
+) -> Option<Vec<T>> {
+    if log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace) {
+        return None;
+    }
+    let program = unit.decoded.as_ref()?;
+    // Compilation runs asynchronously. Do not probe the cache again for
+    // unready or unsupported programs on each worker.
+    let Some(compiled) = jit::compiled(unit, program) else {
+        return Some(interpret_vertices(unit, program, inputs, false).iter().map(single).collect());
+    };
+    Some(project_compiled(&compiled, unit, program, inputs, columns, single))
+}
+
+#[cfg(feature = "jit")]
+fn project_compiled<T>(
+    compiled: &jit::Compiled,
+    unit: &ShaderUnit,
+    program: &Program,
+    inputs: &[[Vec4; INPUT_REGISTERS]],
+    columns: impl Fn(&[[[f32; 4]; 4]; OUTPUT_REGISTERS], usize, &mut Vec<T>),
+    single: impl Fn(&[Vec4; OUTPUT_REGISTERS]) -> T,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(inputs.len());
+    let (mut uniforms, mut blocks, mut forks) = (None, Vec::new(), Vec::new());
+    jit::vertex_batches(compiled, unit, program, inputs, |lanes, ctx| {
+        if let Some(ctx) = ctx {
+            columns(&ctx.outputs, lanes.len(), &mut out);
+        } else {
+            let uniforms = uniforms.get_or_insert_with(|| batch::Uniforms::new(unit));
+            let mut dst = [[ZERO; OUTPUT_REGISTERS]; 4];
+            let dst = &mut dst[..lanes.len()];
+            batch::run(unit, uniforms, program, lanes, dst, &mut blocks, &mut forks);
+            out.extend(dst.iter().map(&single));
+        }
+    });
+    out
 }
 
 /// runs the shader over one vertex
@@ -1236,6 +1294,12 @@ mod tests {
                 batch::run(unit, &uniforms, program, inputs, outputs, &mut blocks, &mut forks)
             });
             assert!(same(&outputs, single), "compiled {tier:?}");
+            // Reconstruct all registers from the same rows used by the
+            // rasterizer, including partial and divergent lane groups.
+            let projected = project_compiled(&compiled, unit, program, inputs, |rows, n, out| {
+                out.extend((0..n).map(|i| rows.map(|reg| reg.map(|c| c[i]))));
+            }, |v| *v);
+            assert!(same(&projected, single), "direct projection {tier:?}");
         }
     }
 

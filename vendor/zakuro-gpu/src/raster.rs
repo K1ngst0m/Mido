@@ -606,6 +606,27 @@ impl VertexPlan {
             PLAN_ONE => 1.0,
             from => outputs[from as usize],
         };
+        Self::pick(get)
+    }
+
+    #[cfg(feature = "jit")]
+    fn project(&self, registers: &[[[f32; 4]; 4]; shader::OUTPUT_REGISTERS], count: usize, dst: &mut Vec<Vertex>) {
+        let components = registers.as_flattened();
+        let rows = self.from.map(|reg| match reg {
+            PLAN_ZERO => [0.; 4],
+            PLAN_ONE => [1.; 4],
+            reg => components[reg as usize],
+        });
+        let lane = |i: usize| Self::pick(|slot| rows[slot][i]);
+        if count == 4 {
+            dst.extend([lane(0), lane(1), lane(2), lane(3)]);
+        } else {
+            dst.extend((0..count).map(lane));
+        }
+    }
+
+    #[inline]
+    fn pick(get: impl Fn(usize) -> f32) -> Vertex {
         Vertex {
             clip: [get(0), get(1), get(2), get(3)],
             color: [get(4), get(5), get(6), get(7)],
@@ -653,7 +674,15 @@ fn process_vertices<'a>(
     }
     // each vertex made once, by the threads that shade it
     let plan = VertexPlan::new(&map, registers[REG_VS_OUTPUT_MASK]);
-    let vertices = shade_with(vertex_shader, inputs, |outputs| plan.vertex(&outputs));
+    let vertices = shade_with(inputs, |chunk| {
+        #[cfg(feature = "jit")]
+        if let Some(vertices) = shader::project(
+            vertex_shader, chunk, |rows, n, dst| plan.project(rows, n, dst), |v| plan.vertex(v),
+        ) {
+            return vertices;
+        }
+        shader::run_vertices(vertex_shader, chunk).into_iter().map(|v| plan.vertex(&v)).collect()
+    });
     (vertices, order)
 }
 
@@ -1157,22 +1186,21 @@ const PARALLEL_CHUNK: usize = 64;
 
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
     let mask = registers[REG_VS_OUTPUT_MASK];
-    shade_with(unit, inputs, |outputs| pack_outputs(&outputs, mask))
+    shade_with(inputs, |chunk| shader::run_vertices(unit, chunk).into_iter().map(|v| pack_outputs(&v, mask)).collect())
 }
 
 /// runs the vertex shader over inputs, over threads when there are enough of them,
 /// plus what to do w/ each one's outputs on the thread that made them, in the inputs' order
 fn shade_with<T: Send>(
-    unit: &ShaderUnit,
     inputs: &[[Vec4; shader::INPUT_REGISTERS]],
-    then: impl Fn([Vec4; shader::OUTPUT_REGISTERS]) -> T + Sync,
+    shade: impl Fn(&[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<T> + Sync,
 ) -> Vec<T> {
     if inputs.len() < PARALLEL_VERTICES {
-        return shader::run_vertices(unit, inputs).into_iter().map(then).collect();
+        return shade(inputs);
     }
     // a few chunks per thread, handing out lots of small ones costs more than the threads waiting on the last
     let chunk = (inputs.len() / (rayon::current_num_threads() * 4)).next_multiple_of(8).max(PARALLEL_CHUNK);
-    inputs.par_chunks(chunk).flat_map_iter(|chunk| shader::run_vertices(unit, chunk).into_iter().map(&then)).collect()
+    inputs.par_chunks(chunk).flat_map_iter(&shade).collect()
 }
 
 fn geometry_stage(
@@ -2816,17 +2844,29 @@ pub fn draw<M: GpuMemory>(
     if let Some(hardware) = resources.hardware.as_mut() {
         hardware.see_mesh(vertex_count as usize);
     }
-    // the vertex work another thread did, when the walk ahead saw the draw as it is
-    if let Some(handed) = handed.filter(|handed| handed.holds(registers, vertex_shader, geometry_shader, fixed_attributes, memory.writes())) {
-        match handed.take() {
+    // A newly translated mesh can still miss a specialized pipeline.
+    // Keep speculative placement until a batch draws without a miss.
+    #[cfg(feature = "vulkan")]
+    let try_gpu = resources.hardware.as_ref().is_some_and(|hardware| hardware.shade_mesh(vertex_count as usize, true))
+        && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2;
+    #[cfg(not(feature = "vulkan"))]
+    let try_gpu = false;
+    let prepared = |work: Handed, resources: &mut Resources, memory: &mut M| {
+        if !work.holds(registers, vertex_shader, geometry_shader, fixed_attributes, memory.writes()) {
+            return false;
+        }
+        match work.take() {
             Some(Some(prepared)) => {
                 rasterize(registers, memory, resources, Vertices::Prepared(&prepared));
-                return vertex_count;
+                true
             }
-            // nothing to draw it in
-            Some(None) => return vertex_count,
-            None => {}
+            Some(None) => true,
+            None => false,
         }
+    };
+    let mut handed = handed;
+    if !try_gpu && handed.take().is_some_and(|work| prepared(work, resources, memory)) {
+        return vertex_count;
     }
 
     let attribute_base = loc_register(registers, REG_ATTRIBUTE_BASE);
@@ -2857,7 +2897,7 @@ pub fn draw<M: GpuMemory>(
     );
     // the GPU decodes the arrays itself when it shades the draw, from the first vertex the draw uses to the last
     #[cfg(feature = "vulkan")]
-    if resources.hardware.as_ref().is_some_and(|hardware| hardware.shade_mesh(vertex_count as usize, true)) && registers[REG_GEOSTAGE_CONFIG] & 0x3 != 2 {
+    if try_gpu {
         let index_short = registers[REG_INDEX_ARRAY] & 0x8000_0000 != 0;
         let first_vertex = registers[REG_VERTEX_OFFSET];
         let (first, span) = if indexed {
@@ -2887,6 +2927,10 @@ pub fn draw<M: GpuMemory>(
                 return vertex_count;
             }
         }
+    }
+    if handed.is_some_and(|work| prepared(work, resources, memory)) {
+        resources.scratch = Some(scratch);
+        return vertex_count;
     }
     fetch(registers, memory, &mut scratch, indexed);
     #[cfg(feature = "vulkan")]
@@ -3431,6 +3475,18 @@ mod tests {
                     _ => next() as f32 / 1000.0 - 1000.0,
                 })
             });
+            #[cfg(feature = "jit")]
+            {
+                let regs = std::array::from_fn(|r| std::array::from_fn(|c| [outputs[r][c], outputs[r][(c + 1) % 4], -0., 3.]));
+                let mut dst = Vec::new();
+                let count = case % 4 + 1;
+                plan.project(&regs, count, &mut dst);
+                assert_eq!(dst.len(), count);
+                for (i, v) in dst.iter().enumerate() {
+                    let original = regs.map(|reg| reg.map(|col| col[i]));
+                    assert_eq!(vertex_bits(v), vertex_bits(&plan.vertex(&original)));
+                }
+            }
             let expected = picked_vertex(&map, &pack_outputs(&outputs, mask));
             assert_eq!(vertex_bits(&plan.vertex(&outputs)), vertex_bits(&expected), "case {case}, mask 0x{mask:04X}, map {map:?}");
         }

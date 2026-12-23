@@ -1756,27 +1756,39 @@ struct MeshWindow {
     min_vertices: usize,
     remaining: u8,
     seen: bool,
+    shaded: bool,
+    proven: bool,
 }
 
 impl MeshWindow {
     fn new(min_vertices: usize) -> Self {
-        Self { min_vertices, remaining: 0, seen: false }
+        Self { min_vertices, remaining: 0, seen: false, shaded: false, proven: false }
     }
 
     fn observe(&mut self, count: usize) {
         self.seen |= count >= self.min_vertices;
     }
 
-    fn finish_batch(&mut self) {
+    fn finish_batch(&mut self, outstanding: usize) {
         self.remaining = if std::mem::take(&mut self.seen) { 12 } else { self.remaining.saturating_sub(1) };
+        // Seeing a large model is enough to try the GPU, but keep CPU
+        // lookahead until a batch has actually used a translated pipeline.
+        self.proven = self.ready(outstanding) && (self.proven || self.shaded);
+        self.shaded = false;
+    }
+
+    fn ahead(&self, outstanding: usize) -> bool {
+        !self.proven || !self.ready(outstanding)
     }
 
     fn ready(&self, outstanding: usize) -> bool {
         self.remaining != 0 && outstanding == 0
     }
 
-    fn eligible(&self, count: usize, raw: bool, outstanding: usize) -> bool {
-        raw && count >= self.min_vertices && self.ready(outstanding)
+    fn eligible(&self, count: usize, raw: bool) -> bool {
+        // A different pipeline can be compiling. A miss on this one
+        // returns to CPU placement without waiting for that compiler.
+        raw && count >= self.min_vertices
     }
 }
 
@@ -2331,7 +2343,7 @@ impl Hardware {
     }
 
     pub(crate) fn cpu_ahead(&self) -> bool {
-        !self.shades || self.meshes.as_ref().is_some_and(|window| !window.ready(self.compiler.outstanding))
+        !self.shades || self.meshes.as_ref().is_some_and(|window| window.ahead(self.compiler.outstanding))
     }
 
     pub(crate) fn see_mesh(&mut self, count: usize) {
@@ -2341,7 +2353,7 @@ impl Hardware {
     }
 
     pub(crate) fn shade_mesh(&self, count: usize, raw: bool) -> bool {
-        self.shades && self.meshes.as_ref().is_none_or(|window| window.eligible(count, raw, self.compiler.outstanding))
+        self.shades && self.meshes.as_ref().is_none_or(|window| window.eligible(count, raw))
     }
 
     /// how many times the console's res it draws at
@@ -4327,6 +4339,11 @@ impl Hardware {
         let Some((mut pipeline, mut selected)) = self.pipeline_for(key, translating)? else {
             return Ok(false);
         };
+        if matches!(draw.geometry, Geometry::Shaded(_)) {
+            if let Some(window) = &mut self.meshes {
+                window.shaded = true;
+            }
+        }
         // A model preview may use the same vertex program as the next
         // area but with different flags, lighting and texture stages.
         // Compile one variant that reads those flags at draw time and
@@ -6076,7 +6093,7 @@ impl Hardware {
         self.uniforms.at = None;
         self.shading.at = None;
         if let Some(window) = &mut self.meshes {
-            window.finish_batch();
+            window.finish_batch(self.compiler.outstanding);
         }
         self.batch += 1;
 
@@ -6888,24 +6905,46 @@ mod tests {
     #[test]
     fn mesh_shading_keeps_cpu_lookahead_for_startup_and_compilation() {
         let mut window = MeshWindow::new(1024);
+        // A cached pipeline can already draw the first model.
+        assert!(window.eligible(1024, true));
+        assert!(window.ahead(0));
         window.observe(1023);
-        window.finish_batch();
+        window.finish_batch(0);
         assert!(!window.ready(0));
         window.observe(1024);
         window.observe(4);
         assert!(!window.ready(0));
-        window.finish_batch();
-        assert!(!window.eligible(4096, true, 1));
-        assert!(!window.eligible(1023, true, 0));
-        assert!(!window.eligible(1024, false, 0));
-        assert!(window.eligible(1024, true, 0));
+        window.finish_batch(0);
+        assert!(window.eligible(4096, true));
+        assert!(!window.eligible(1023, true));
+        assert!(!window.eligible(1024, false));
+        assert!(window.eligible(1024, true));
+        assert!(window.ahead(0));
+        window.observe(1024);
+        window.shaded = true;
+        window.finish_batch(0);
+        assert!(!window.ahead(0));
+        assert!(window.ahead(1));
+        window.shaded = true;
+        window.finish_batch(1);
+        assert!(window.ahead(0));
+        window.observe(4096);
+        window.finish_batch(0);
+        assert!(window.ahead(0));
+        window.observe(1024);
+        window.shaded = true;
+        window.finish_batch(0);
         for _ in 0..11 {
-            window.finish_batch();
+            window.finish_batch(0);
         }
         assert!(window.ready(0));
-        window.finish_batch();
-        window.finish_batch();
+        assert!(!window.ahead(0));
+        window.finish_batch(0);
+        window.finish_batch(0);
         assert!(!window.ready(0));
+        window.observe(1024);
+        window.finish_batch(0);
+        assert!(window.ahead(0));
     }
 
     #[test]
