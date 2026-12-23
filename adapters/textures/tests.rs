@@ -235,6 +235,49 @@ fn iv_hd_categories_ignore_the_optional_haze_override() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn numbered_downloads_can_span_drives_without_publishing_a_partial_update() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().join("profile");
+    let downloads = tmp.path().join("Downloads");
+    let storage = tmp.path().join("SD Card");
+    fs::create_dir(&downloads)?;
+    fs::create_dir(&storage)?;
+    let one = downloads.join("Art-20261213T072713Z-1-001.zip");
+    let two = downloads.join("Art-20261213T072713Z-1-002.zip");
+    let other = storage.join(two.file_name().unwrap());
+    zip(&one, &[(DEMON, &png())])?;
+    zip(&other, &[(FONT, &png())])?;
+    symlink(&other, &two)?;
+    let alias = storage.join(one.file_name().unwrap());
+    let shortcut = tmp.path().join(one.file_name().unwrap());
+    symlink(&one, &alias)?;
+    symlink(&one, &shortcut)?;
+    for selected in [&one, &two, &alias, &other, &shortcut] {
+        install_pack(&data, selected)?;
+        let lib = Library::read(&data)?;
+        assert_eq!(lib.packs.len(), 1);
+        assert_eq!(lib.packs[0].selected(), 2);
+        assert_eq!(lib.packs[0].name, "Art");
+    }
+
+    let before = Library::read(&data)?;
+    fs::remove_file(&other)?;
+    assert!(install_pack(&data, &one).is_err());
+    fs::remove_file(&two)?;
+    symlink(&one, &two)?;
+    assert!(install_pack(&data, &one).is_err());
+    fs::remove_file(&two)?;
+    let internal = root(&data).join("private.zip");
+    zip(&internal, &[(FONT, &png())])?;
+    symlink(&internal, &two)?;
+    assert!(install_pack(&data, &one).is_err());
+    assert!(Library::read(&data)? == before);
+    Ok(())
+}
+
 #[test]
 fn extracted_drive_parts_stay_in_the_selected_series() -> Result<()> {
     let tmp = tempfile::tempdir()?;

@@ -39,7 +39,7 @@ fn series(stem: &str) -> Option<(&str, &str, usize)> {
     .then(|| (name, prefix, num.parse().unwrap()))
 }
 
-fn parts(path: &Path, folder: bool) -> Result<Vec<PathBuf>> {
+fn parts(path: &Path, resolved: &Path, folder: bool) -> Result<Vec<PathBuf>> {
     let stem = |p: &Path| {
         if folder {
             p.file_name()
@@ -63,8 +63,10 @@ fn parts(path: &Path, folder: bool) -> Result<Vec<PathBuf>> {
         series(&outer).filter(|(name, _, _)| folder && *name == leaf)
     {
         (parent, prefix, true)
+    } else if path != resolved {
+        return parts(resolved, resolved, folder);
     } else {
-        return Ok(vec![path.to_owned()]);
+        return Ok(vec![resolved.to_owned()]);
     };
     let mut found = BTreeMap::new();
     for file in fs::read_dir(root.parent().ok_or(MISSING)?)? {
@@ -74,9 +76,12 @@ fn parts(path: &Path, folder: bool) -> Result<Vec<PathBuf>> {
         let Some((_, _, n)) = series(&name).filter(|(_, s, _)| *s == prefix) else {
             continue;
         };
-        let ty = file.file_type()?;
+        // A download manager may move individual parts to another disk
+        // and leave links with the original numbered names. A missing
+        // target must never turn a multipart update into a partial one.
+        let ty = fs::metadata(&p).map_err(|_| MISSING)?;
         if !(if folder { ty.is_dir() } else { ty.is_file() }) {
-            continue;
+            return Err(MISSING.into());
         }
         if nested {
             p.push(&leaf);
@@ -84,11 +89,21 @@ fn parts(path: &Path, folder: bool) -> Result<Vec<PathBuf>> {
                 return Err(MISSING.into());
             }
         }
-        if found.insert(n, p).is_some() {
+        if found
+            .insert(n, p.canonicalize().map_err(|_| MISSING)?)
+            .is_some()
+        {
             return Err("Duplicate texture pack part".into());
         }
     }
-    if found.is_empty() || found.keys().copied().ne(1..=found.len()) {
+    // A lone shortcut can instead point into a complete export elsewhere.
+    if path != resolved && found.len() == 1 {
+        return parts(resolved, resolved, folder);
+    }
+    if !found.values().any(|part| part == resolved)
+        || found.keys().copied().ne(1..=found.len())
+        || found.values().collect::<BTreeSet<_>>().len() != found.len()
+    {
         return Err(MISSING.into());
     }
     Ok(found.into_values().collect())
@@ -263,6 +278,7 @@ pub fn stage(
 ) -> Result<Staged> {
     let base = root(data);
     fs::create_dir_all(&base)?;
+    let selected = std::path::absolute(source)?;
     let source = source.canonicalize()?;
     let managed = base.canonicalize()?;
     if managed.starts_with(&source) || source.starts_with(&managed) {
@@ -304,12 +320,12 @@ pub fn stage(
             return Err("Choose a texture ZIP or folder".into());
         }
     }
-    let sources = parts(&source, folder)?;
+    let sources = parts(&selected, &source, folder)?;
     for p in &sources {
+        if managed.starts_with(p) || p.starts_with(&managed) {
+            return Err("Select a pack outside the managed texture directory.".into());
+        }
         if folder {
-            if managed.starts_with(p) || p.starts_with(&managed) {
-                return Err("Select a pack outside the managed texture directory.".into());
-            }
             copy.folder(p, p, 0)?;
         } else {
             copy.archive(p)?;
@@ -338,16 +354,27 @@ pub fn stage(
         hash.update(sha);
     }
     let digest = format!("{:x}", hash.finalize());
+    // A flat export has no enclosing pack directory. Picking its second
+    // volume must still find the same library entry and category choices.
+    let export = if folder {
+        selected.file_name()
+    } else {
+        selected.file_stem()
+    }
+    .and_then(|name| name.to_str())
+    .and_then(series)
+    .or_else(|| series(&fallback))
+    .map(|(name, _, _)| name);
     let name = first
         .filter(|n| {
-            same && (!folder || series(&fallback).is_some())
+            same && (!folder || export.is_some())
                 && temp.path().join(n).is_dir()
                 && !n.eq_ignore_ascii_case("textures")
                 && !n.eq_ignore_ascii_case("load")
                 && !n.eq_ignore_ascii_case(&format!("{:016X}", TITLE))
                 && Category::of(&Path::new(n).join("x")) == Category::Other
         })
-        .unwrap_or_else(|| fallback.into_owned());
+        .unwrap_or_else(|| export.unwrap_or(&fallback).to_owned());
     let name: String = name.chars().filter(|c| !c.is_control()).take(96).collect();
     if name.trim().is_empty() {
         return Err("Choose a named texture pack".into());
