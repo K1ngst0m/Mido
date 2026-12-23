@@ -13,7 +13,7 @@ use mido::mods::transaction::Batch;
 use mido::mods::{
     archive, claim, code, language, local, message, model, original, safe_path, Manifest, Profile,
 };
-pub use selection::Selection;
+pub use selection::{PackageAction, Selection};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{

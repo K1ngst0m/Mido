@@ -1,0 +1,456 @@
+// The two games handle presentation, cancel and confirm bindings. This
+// state machine owns the ordered set of edits until an explicit restart.
+use crate::i18n as label;
+use mido::mods::browser::{Browser, Pick};
+
+#[derive(Clone)]
+enum Source {
+    Zip(PathBuf, String),
+    Included(String),
+}
+
+impl Source {
+    fn open(&self) -> Result<fs::File> {
+        match self {
+            Self::Zip(path, _) => Ok(fs::File::open(path)?),
+            Self::Included(name) => bundled::bundled(name),
+        }
+    }
+
+    fn matches(&self, digest: &str) -> bool {
+        match self {
+            Self::Zip(_, expected) => digest == expected,
+            Self::Included(_) => true,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Edit {
+    id: String,
+    file: Option<Source>,
+    version: String,
+}
+
+#[derive(Clone, Default)]
+enum Panel {
+    #[default]
+    List,
+    Manage,
+    Files(Browser),
+    Included,
+    Remove(usize),
+    Review(Edit),
+}
+
+pub enum PackageAction {
+    Focus(usize),
+    Back,
+    Apply,
+    Picker,
+    Other(PathBuf),
+}
+
+impl Selection {
+    fn ids(&self) -> Vec<&str> {
+        self.packages
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.edits
+                    .iter()
+                    .filter(|e| !self.packages.contains(&e.id))
+                    .map(|e| e.id.as_str()),
+            )
+            .collect()
+    }
+
+    pub fn in_list(&self) -> bool {
+        matches!(self.panel, Panel::List)
+    }
+
+    pub fn manage(&mut self) {
+        if self.managed {
+            self.panel = Panel::Manage;
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.panel {
+            Panel::List => label::IV_MOD_PACKAGES,
+            Panel::Manage => label::MOD_MANAGE,
+            Panel::Files(_) => label::MOD_BROWSE,
+            Panel::Included => label::MOD_EXAMPLES,
+            Panel::Remove(_) => label::MOD_DELETE,
+            Panel::Review(ref e) if e.file.is_none() => label::MOD_DELETE,
+            Panel::Review(_) => label::MOD_REVIEW,
+        }
+    }
+
+    pub fn hint(&self, row: usize) -> &str {
+        match &self.panel {
+            Panel::Files(browser) => browser.hint(),
+            Panel::Included => label::MOD_BUILTIN_HINT,
+            Panel::Review(e) if e.file.is_none() => label::MOD_REMOVE_HINT,
+            Panel::Remove(_) => label::MOD_REMOVE_HINT,
+            Panel::Manage | Panel::Review(_) => label::MOD_AUTOMATIC,
+            Panel::List
+                if row > 0
+                    && row <= PAGE
+                    && self.ids().get(self.offset + row - 1).is_some_and(|id| {
+                        !self.original.disabled.contains(*id)
+                            && self.versions.contains_key(*id)
+                            && self.loaded.as_ref().is_some_and(|s| !s.contains(*id))
+                    }) =>
+            {
+                label::MOD_SKIPPED_LOCALE
+            }
+            Panel::List if self.changed() => label::MOD_PENDING_HINT,
+            Panel::List if self.packages.is_empty() && self.managed => label::MOD_AUTOMATIC,
+            Panel::List => label::IV_TURN_PACKAGES_ON_OR_OFF,
+        }
+    }
+
+    pub fn review(&self) -> Option<(String, String)> {
+        let Panel::Review(e) = &self.panel else {
+            return None;
+        };
+        let old = self.versions.get(&e.id);
+        let version = match (&e.file, old) {
+            (None, _) => format!("{}  {}", e.version, label::PACK_REMOVE),
+            (_, Some(before)) => format!("{before} > {}", e.version),
+            _ => format!("{}  {}", label::MOD_NEW, e.version),
+        };
+        Some((e.id.clone(), version))
+    }
+
+    fn examples(&self) -> Vec<&'static str> {
+        ["training", "payout", "wardrobe"]
+            .into_iter()
+            .filter(|id| example_manifest(id).is_ok() && !self.ids().contains(id))
+            .collect()
+    }
+
+    fn label(&self, id: &str) -> (String, String) {
+        let after = self.staged.disabled.contains(id);
+        let original = self.original.disabled.contains(id);
+        let before = if original {
+            label::OFF
+        } else if self.failure.is_some() || self.loaded.as_ref().is_some_and(|s| !s.contains(id)) {
+            label::SKIPPED
+        } else {
+            label::ON
+        };
+        let edit = self.edits.iter().find(|e| e.id == id);
+        let version = edit.map(|e| &e.version).or_else(|| self.versions.get(id));
+        let title = version.map_or_else(|| id.to_owned(), |v| format!("{id}  {v}"));
+        let value = if let Some(edit) = edit {
+            if edit.file.is_none() {
+                label::PACK_REMOVE.into()
+            } else if after {
+                format!("{} > {}", label::PENDING, label::OFF)
+            } else if self.packages.iter().any(|s| s == id) {
+                label::MOD_UPDATE.into()
+            } else {
+                label::MOD_NEW.into()
+            }
+        } else if original != after {
+            format!("{before} > {}", if after { label::OFF } else { label::ON })
+        } else {
+            before.into()
+        };
+        (title, value)
+    }
+
+    fn pages(rows: &mut Vec<(String, String)>, offset: usize, count: usize) {
+        if offset + PAGE < count {
+            rows.push((label::NEXT_PAGE.into(), String::new()));
+        }
+        if offset > 0 {
+            rows.push((label::PREVIOUS_PAGE.into(), String::new()));
+        }
+    }
+
+    pub fn rows(&self) -> Vec<(String, String)> {
+        let row = |s: &str| (s.into(), String::new());
+        match &self.panel {
+            Panel::List => {
+                let ids = self.ids();
+                let mut rows = vec![];
+                if !ids.is_empty() || !self.managed {
+                    rows.push((
+                        label::APPLY_AND_RESTART.into(),
+                        if self.changed() {
+                            label::PENDING.into()
+                        } else {
+                            String::new()
+                        },
+                    ));
+                    rows.extend(
+                        ids.iter()
+                            .skip(self.offset)
+                            .take(PAGE)
+                            .map(|id| self.label(id)),
+                    );
+                    Self::pages(&mut rows, self.offset, ids.len());
+                }
+                if self.managed {
+                    rows.push(row(if ids.is_empty() {
+                        label::IV_INSTALL_MOD
+                    } else {
+                        label::MOD_MANAGE
+                    }));
+                }
+                rows
+            }
+            Panel::Manage => {
+                let mut rows = vec![row(label::MOD_BROWSE), row(label::PACK_ZIP)];
+                if !self.examples().is_empty() {
+                    rows.push(row(label::MOD_EXAMPLES));
+                }
+                if !self.catalog.packages.is_empty() {
+                    rows.push(row(label::MOD_DELETE));
+                }
+                if !self.edits.is_empty() {
+                    rows.push(row(label::MOD_UNDO));
+                }
+                rows.push(row(label::GO_BACK));
+                rows
+            }
+            Panel::Included => {
+                let mut rows: Vec<_> = self.examples().into_iter().map(row).collect();
+                rows.push(row(label::GO_BACK));
+                rows
+            }
+            Panel::Files(browser) => browser.rows(),
+            Panel::Remove(offset) => {
+                let mut rows = self
+                    .catalog
+                    .packages
+                    .iter()
+                    .skip(*offset)
+                    .take(PAGE)
+                    .map(|p| (p.id.clone(), p.version.clone()))
+                    .collect::<Vec<_>>();
+                Self::pages(&mut rows, *offset, self.catalog.packages.len());
+                rows.push(row(label::GO_BACK));
+                rows
+            }
+            Panel::Review(e) => {
+                let action = if e.file.is_none() {
+                    label::PACK_REMOVE
+                } else if self.packages.contains(&e.id) {
+                    label::MOD_UPDATE
+                } else {
+                    label::MOD_ADD
+                };
+                vec![row(label::GO_BACK), (action.into(), e.id.clone())]
+            }
+        }
+    }
+
+    fn toggle(&mut self, row: usize) -> usize {
+        if row == 0 {
+            return 0;
+        }
+        let ids = self.ids();
+        if let Some(id) = ids.get(self.offset + row - 1).filter(|_| row <= PAGE) {
+            let id = (*id).to_owned();
+            if self.edits.iter().any(|e| e.id == id && e.file.is_none()) {
+                self.edits.retain(|e| e.id != id);
+                self.restore_choice(&id);
+            } else if !self.staged.disabled.remove(&id) {
+                self.staged.disabled.insert(id);
+            }
+            return row;
+        }
+        if row == PAGE + 1 && self.offset + PAGE < ids.len() {
+            self.offset += PAGE;
+        } else {
+            self.offset = self.offset.saturating_sub(PAGE);
+        }
+        1
+    }
+
+    fn restore_choice(&mut self, id: &str) {
+        if self.original.disabled.contains(id) {
+            self.staged.disabled.insert(id.into());
+        } else {
+            self.staged.disabled.remove(id);
+        }
+    }
+
+    fn preview(&mut self, manifest: Manifest, file: Source) -> Result<PackageAction> {
+        install::check_manifest(&manifest)?;
+        if !self.managed
+            || (self.packages.contains(&manifest.id)
+                && !self.catalog.packages.iter().any(|p| p.id == manifest.id))
+        {
+            return Err(format!("{} is managed by profile.toml", manifest.id).into());
+        }
+        self.panel = Panel::Review(Edit {
+            id: manifest.id,
+            version: manifest.version,
+            file: Some(file),
+        });
+        Ok(PackageAction::Focus(0))
+    }
+
+    pub fn import_file(&mut self, path: PathBuf) -> Result<PackageAction> {
+        use std::io::{Read, Seek};
+        if path.is_dir()
+            || !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+        {
+            return Ok(PackageAction::Other(path));
+        }
+        let mut file = fs::File::open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err("Choose a local ZIP file".into());
+        }
+        let manifest = {
+            let mut zip = zip::ZipArchive::new(&mut file)?;
+            let mut indices = zip.file_names().enumerate().filter_map(|(index, n)| {
+                (n.ok()?.rsplit('/').next() == Some("mod.toml")).then_some(index)
+            });
+            let Some(index) = indices.next() else {
+                return Ok(PackageAction::Other(path));
+            };
+            if indices.next().is_some() {
+                return Err("Use one mod per ZIP".into());
+            }
+            drop(indices);
+            let mut entry = zip.by_index(index)?;
+            let mut text = String::new();
+            (&mut entry)
+                .take(1024 * 1024 + 1)
+                .read_to_string(&mut text)?;
+            if text.len() > 1024 * 1024 {
+                return Err("Mod manifest exceeds 1 MiB".into());
+            }
+            toml::from_str::<Manifest>(&text)?
+        };
+        if file.metadata()?.len() > 512 << 20 {
+            return Err("Expected a mod ZIP up to 512 MiB".into());
+        }
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        self.preview(
+            manifest,
+            Source::Zip(path, format!("{:x}", hash.finalize())),
+        )
+    }
+
+    fn stage_edit(&mut self, edit: Edit) {
+        if let Some(old) = self.edits.iter_mut().find(|e| e.id == edit.id) {
+            if old.file.is_none() || edit.file.is_none() {
+                self.staged.disabled.remove(&edit.id);
+            }
+            *old = edit;
+        } else {
+            if edit.file.is_none() || !self.packages.contains(&edit.id) {
+                self.staged.disabled.remove(&edit.id);
+            }
+            self.edits.push(edit);
+        }
+        self.offset = 0;
+        self.panel = Panel::List;
+    }
+
+    pub fn command(
+        &mut self,
+        data: &Path,
+        row: usize,
+        back: bool,
+        accept: bool,
+    ) -> Result<PackageAction> {
+        use PackageAction::*;
+        if !back && !accept {
+            return Ok(Focus(
+                if self.in_list()
+                    && row > 0
+                    && row <= PAGE
+                    && self.ids().get(self.offset + row - 1).is_some()
+                {
+                    self.toggle(row)
+                } else {
+                    row
+                },
+            ));
+        }
+        let rows = self.rows();
+        if !back && row >= rows.len() {
+            return Ok(Focus(0));
+        }
+        let label = if back {
+            label::GO_BACK
+        } else {
+            rows[row].0.as_str()
+        };
+        let mut focus = 0;
+        match &mut self.panel {
+            Panel::List if back => return Ok(Back),
+            Panel::List if self.managed && row + 1 == rows.len() => self.manage(),
+            Panel::List if row == 0 => {
+                if self.changed() || (self.editable() && self.failure.is_some()) {
+                    return Ok(Apply);
+                }
+            }
+            Panel::List => focus = self.toggle(row),
+            Panel::Manage => match label {
+                label::MOD_BROWSE => self.panel = Panel::Files(Browser::open(data, false)?),
+                label::PACK_ZIP => return Ok(Picker),
+                label::MOD_EXAMPLES => self.panel = Panel::Included,
+                label::MOD_DELETE => self.panel = Panel::Remove(0),
+                label::MOD_UNDO => {
+                    if let Some(edit) = self.edits.pop() {
+                        self.restore_choice(&edit.id);
+                    }
+                    self.panel = Panel::List;
+                    self.offset = 0;
+                }
+                _ => {
+                    self.panel = Panel::List;
+                    focus = self.rows().len() - 1;
+                }
+            },
+            Panel::Files(browser) => {
+                match if back {
+                    browser.back()?
+                } else {
+                    browser.select(row)?
+                } {
+                    Pick::Stay(i) => focus = i,
+                    Pick::Exit => self.panel = Panel::Manage,
+                    Pick::Open(path) => return self.import_file(path),
+                }
+            }
+            Panel::Included if label != label::GO_BACK => {
+                let manifest = toml::from_str(example_manifest(label)?)?;
+                return self.preview(manifest, Source::Included(label.into()));
+            }
+            Panel::Remove(offset) if label != label::GO_BACK => {
+                if row < PAGE && *offset + row < self.catalog.packages.len() {
+                    let p = &self.catalog.packages[*offset + row];
+                    self.panel = Panel::Review(Edit {
+                        id: p.id.clone(),
+                        version: p.version.clone(),
+                        file: None,
+                    });
+                } else if label == label::NEXT_PAGE {
+                    *offset += PAGE;
+                } else {
+                    *offset = offset.saturating_sub(PAGE);
+                }
+            }
+            Panel::Review(edit) if !back && row == 1 => {
+                let edit = edit.clone();
+                self.stage_edit(edit);
+            }
+            Panel::Included | Panel::Remove(_) | Panel::Review(_) => self.panel = Panel::Manage,
+        }
+        Ok(Focus(focus))
+    }
+}

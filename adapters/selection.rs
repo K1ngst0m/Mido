@@ -2,7 +2,8 @@
 //! third-party manifests. A different ordered package list gets a fresh key.
 use super::*;
 use std::io::Write;
-const PAGE: usize = 8;
+const PAGE: usize = 7;
+include!("package_menu.rs");
 
 #[derive(serde::Serialize, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
@@ -15,6 +16,8 @@ pub struct Selection {
     packages: Vec<String>,
     catalog: install::Catalog,
     managed: bool,
+    panel: Panel,
+    edits: Vec<Edit>,
     loaded: Option<BTreeSet<String>>,
     versions: BTreeMap<String, String>,
     original: Choices,
@@ -55,6 +58,8 @@ impl Selection {
                 .collect(),
             managed: source == data.join("profile.toml"),
             catalog: catalog.clone(),
+            panel: Panel::default(),
+            edits: vec![],
             loaded: None,
             versions: catalog
                 .packages
@@ -112,7 +117,7 @@ impl Selection {
         !self.packages.is_empty()
     }
     pub fn changed(&self) -> bool {
-        self.original.disabled != self.staged.disabled
+        !self.edits.is_empty() || self.original.disabled != self.staged.disabled
     }
     pub fn summary(&self) -> String {
         if self.failure.is_some() {
@@ -137,72 +142,8 @@ impl Selection {
     pub fn reset(&mut self) {
         self.offset = 0;
         self.staged = self.original.clone();
-    }
-    pub fn rows(&self) -> Vec<(String, String)> {
-        let mut v = vec![(
-            crate::i18n::APPLY_AND_RESTART.into(),
-            if self.changed() {
-                crate::i18n::PENDING.into()
-            } else {
-                String::new()
-            },
-        )];
-        for id in self.packages.iter().skip(self.offset).take(PAGE) {
-            v.push((
-                self.versions
-                    .get(id)
-                    .map_or_else(|| id.clone(), |v| format!("{id}  {v}")),
-                {
-                    let before = if self.original.disabled.contains(id) {
-                        crate::i18n::OFF
-                    } else if self.failure.is_some()
-                        || self.loaded.as_ref().is_some_and(|s| !s.contains(id))
-                    {
-                        crate::i18n::SKIPPED
-                    } else {
-                        crate::i18n::ON
-                    };
-                    if self.original.disabled.contains(id) != self.staged.disabled.contains(id) {
-                        let after = if self.staged.disabled.contains(id) {
-                            crate::i18n::OFF
-                        } else {
-                            crate::i18n::ON
-                        };
-                        format!("{before} > {after}")
-                    } else {
-                        before.into()
-                    }
-                },
-            ));
-        }
-        if self.offset + PAGE < self.packages.len() {
-            v.push((crate::i18n::NEXT_PAGE.into(), String::new()));
-        }
-        if self.offset > 0 {
-            v.push((crate::i18n::PREVIOUS_PAGE.into(), String::new()));
-        }
-        v
-    }
-    pub fn toggle(&mut self, row: usize) -> usize {
-        if row == 0 {
-            return 0;
-        }
-        if let Some(id) = self
-            .packages
-            .get(self.offset + row - 1)
-            .filter(|_| row <= PAGE)
-        {
-            if !self.staged.disabled.remove(id) {
-                self.staged.disabled.insert(id.clone());
-            }
-            return row;
-        }
-        if row == PAGE + 1 && self.offset + PAGE < self.packages.len() {
-            self.offset += PAGE;
-        } else {
-            self.offset = self.offset.saturating_sub(PAGE);
-        }
-        1
+        self.edits.clear();
+        self.panel = Panel::List;
     }
     pub(super) fn filter(&self, plan: &mut Profile) {
         plan.packages.retain(|p| !self.staged.disabled.contains(p));
@@ -212,7 +153,32 @@ impl Selection {
         let source = options.profile.as_deref().unwrap_or(&source);
         self.check(&Self::reload(&options.data, source)?)?;
         let mut batch = Batch::default();
-        Active::verify_plan(options, &self.catalog, Some(self))?;
+        if self.edits.is_empty() {
+            Active::verify_plan(options, &self.catalog, Some(self))?;
+        } else {
+            if !self.managed || options.safe_mode || options.profile.is_some() {
+                return Err("Open the default profile to manage installed packages.".into());
+            }
+            let mut update = install::Update::begin(&options.data, &mut batch)?;
+            if self.catalog != update.next {
+                return Err("Packages changed on disk. Reopen the game first.".into());
+            }
+            for edit in &self.edits {
+                if let Some(file) = &edit.file {
+                    let p = update.stage(file.open()?)?;
+                    if p.id != edit.id || p.version != edit.version || !file.matches(&p.directory) {
+                        return Err(format!(
+                            "{} changed after selection. Choose the file again.",
+                            edit.id
+                        )
+                        .into());
+                    }
+                } else {
+                    update.next.packages.retain(|p| p.id != edit.id);
+                }
+            }
+            update.publish(Some(options), Some(self))?;
+        }
         self.save(&mut batch)?;
         batch.finish();
         Ok(())
@@ -251,15 +217,16 @@ mod tests {
             packages: (0..17).map(|n| n.to_string()).collect(),
             ..Default::default()
         };
-        assert_eq!(selection.toggle(9), 1);
+        assert_eq!(selection.toggle(8), 1);
+        selection.toggle(7);
         selection.toggle(8);
-        selection.toggle(9);
         selection.toggle(1);
         selection.toggle(2);
+        selection.toggle(4); // Previous page after the final three rows.
         assert_eq!(
-            selection.rows()[8],
+            selection.rows()[7],
             (
-                "15".into(),
+                "13".into(),
                 format!("{} > {}", crate::i18n::ON, crate::i18n::OFF)
             )
         );
@@ -270,7 +237,10 @@ mod tests {
         selection.filter(&mut plan);
         assert_eq!(
             plan.packages,
-            (0..15).map(|n| n.to_string()).collect::<Vec<_>>()
+            (0..13)
+                .chain([16])
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
         );
         selection.reset();
         assert!(!selection.changed());

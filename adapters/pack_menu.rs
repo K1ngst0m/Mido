@@ -1,3 +1,4 @@
+use mido::mods::browser::{Browser, Pick};
 use std::{
     path::PathBuf,
     sync::{
@@ -12,6 +13,7 @@ const PAGE_SIZE: usize = 8;
 pub enum Screen {
     Library,
     Source,
+    Files,
     Reading,
     Detail,
     Categories,
@@ -21,6 +23,7 @@ pub enum Screen {
 #[derive(Default)]
 pub struct Manager {
     pub live: Live,
+    browser: Browser,
     original: Library,
     draft: Library,
     index: usize,
@@ -50,6 +53,7 @@ impl Manager {
     }
     fn reset(&mut self) {
         self.picker = None;
+        self.browser = Browser::default();
         self.stage = None;
         self.cancel();
         self.update = false;
@@ -61,6 +65,7 @@ impl Manager {
             Library => t::TEXTURE_PACKS,
             Source if self.update => t::PACK_REPLACE,
             Source => t::PACK_INSTALL,
+            Files => t::MOD_BROWSE,
             Reading => t::PACK_PROGRESS,
             Detail => &self.draft.packs[self.index].name,
             Categories => t::PACK_CATEGORIES,
@@ -71,12 +76,13 @@ impl Manager {
         }
         .into()
     }
-    pub fn hint(&self, screen: Screen, row: usize) -> &'static str {
+    pub fn hint(&self, screen: Screen, row: usize) -> &str {
         use Screen::*;
         match screen {
             Library if self.draft.packs.is_empty() => t::PACK_PICK,
             Library => t::PACK_HELP,
             Source => t::PACK_PICK,
+            Files => self.browser.hint(),
             Detail | Categories if self.draft.packs[self.index].incomplete_hd() => t::PACK_PARTS,
             Detail if row == 2 => t::PACK_PREWARM_HELP,
             Detail => t::PACK_HELP,
@@ -126,7 +132,16 @@ impl Manager {
                     .iter()
                     .skip(self.offset)
                     .take(PAGE_SIZE)
-                    .map(|entry| (entry.name.clone(), on(entry.enabled).into()))
+                    .map(|entry| {
+                        let status = if !entry.enabled {
+                            t::OFF
+                        } else if self.live.counts(entry).is_some() {
+                            t::MOD_NOW
+                        } else {
+                            t::MOD_INACTIVE
+                        };
+                        (entry.name.clone(), status.into())
+                    })
                     .collect();
                 rows.push(row(t::PACK_INSTALL));
                 if self.offset + PAGE_SIZE < self.draft.packs.len() {
@@ -137,7 +152,8 @@ impl Manager {
                 }
                 rows
             }
-            Source => vec![row(t::PACK_ZIP), row(t::PACK_FOLDER)],
+            Source => vec![row(t::PACK_ZIP), row(t::PACK_FOLDER), row(t::MOD_BROWSE)],
+            Files => self.browser.rows(),
             Reading => vec![(t::CANCEL.into(), self.count.to_string())],
             Detail => {
                 let pack = &self.draft.packs[self.index];
@@ -327,6 +343,7 @@ impl Menu {
                 tx.reset();
                 self.texture_page(Library, 0)
             }
+            Files => self.texture_page(Source, 2),
             Source if tx.update => {
                 tx.update = false;
                 self.texture_page(Detail, 4)
@@ -354,6 +371,22 @@ impl Menu {
             return false;
         }
         let row = self.row;
+        if s == Files {
+            let result = if d == Back {
+                self.textures.browser.back()
+            } else if d == Accept {
+                self.textures.browser.select(row)
+            } else {
+                return false;
+            };
+            match result {
+                Ok(Pick::Stay(i)) => self.row = i,
+                Ok(Pick::Open(path)) => self.import_textures(path),
+                Ok(Pick::Exit) => self.texture_back(s),
+                Err(e) => self.notice = e.to_string(),
+            }
+            return false;
+        }
         if d == Back {
             self.texture_back(s);
             return false;
@@ -378,6 +411,13 @@ impl Menu {
                     self.row = 0;
                 }
             }
+            Source if d == Accept && row == 2 => match Browser::open(&self.data, true) {
+                Ok(browser) => {
+                    tx.browser = browser;
+                    self.texture_page(Files, 0);
+                }
+                Err(e) => self.notice = e.to_string(),
+            },
             Source if d == Accept => {
                 tx.picker = Some(if row == 0 {
                     super::Picker::Textures

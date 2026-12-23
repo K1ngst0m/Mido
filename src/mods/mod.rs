@@ -1,5 +1,6 @@
 //! Common mod formats. Installation and loading use the same manifest and validators.
 pub mod archive;
+pub mod browser;
 pub mod charset;
 pub mod code;
 pub mod language;

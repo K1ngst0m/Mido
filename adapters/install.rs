@@ -16,7 +16,7 @@ pub(super) struct Catalog {
 pub(super) struct Package {
     pub id: String,
     pub version: String,
-    directory: String,
+    pub directory: String,
 }
 impl Catalog {
     pub fn read(data: &Path) -> Result<Self> {
