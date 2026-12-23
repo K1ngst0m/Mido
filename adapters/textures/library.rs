@@ -202,7 +202,11 @@ impl Library {
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
         file.as_file().sync_all()?;
         if let Some(s) = stage {
-            batch.promote(s.temp.path(), &base.join(&s.entry.directory), s.entry.digest)?;
+            batch.promote(
+                s.temp.path(),
+                &base.join(&s.entry.directory),
+                s.entry.digest,
+            )?;
         }
         batch.publish(&base.join("library.json"), file)?;
         for p in &previous.packs {
