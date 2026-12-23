@@ -114,7 +114,7 @@ impl Selection {
         self.failure.as_deref()
     }
     pub fn editable(&self) -> bool {
-        !self.packages.is_empty()
+        !self.packages.is_empty() || !self.edits.is_empty()
     }
     pub fn changed(&self) -> bool {
         !self.edits.is_empty() || self.original.disabled != self.staged.disabled
@@ -211,6 +211,29 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_pending_package_can_be_applied_before_it_is_live() {
+        let mut selection = Selection {
+            managed: true,
+            ..Default::default()
+        };
+        assert!(!selection.editable());
+        selection.stage_edit(Edit {
+            id: "first".into(),
+            version: "1".into(),
+            file: Some(Source::Included("first".into())),
+        });
+        assert!(selection.editable());
+        assert_eq!(selection.rows().len(), 3);
+        assert!(matches!(
+            selection.command(Path::new("."), 0, false, true),
+            Ok(PackageAction::Apply)
+        ));
+        assert_eq!(selection.summary(), crate::i18n::NO_PACKAGES);
+        selection.reset();
+        assert!(!selection.editable());
+    }
+
     #[test]
     fn pages_do_not_reorder_the_profile() {
         let mut selection = Selection {

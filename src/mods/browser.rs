@@ -18,6 +18,7 @@ struct Entry {
 #[derive(Clone, Default)]
 pub struct Browser {
     here: PathBuf,
+    home: PathBuf,
     history: Vec<(PathBuf, usize)>,
     entries: Vec<Entry>,
     roots: Vec<Entry>,
@@ -39,6 +40,7 @@ impl Browser {
             .unwrap_or_else(|| data.to_path_buf());
         let mut browser = Self {
             textures,
+            home: home.clone(),
             ..Self::default()
         };
         let mut roots = vec![
@@ -124,9 +126,19 @@ impl Browser {
         }
         for e in self.entries.iter().skip(self.offset).take(PAGE) {
             let label = if self.here.as_os_str().is_empty() {
-                e.path.as_os_str()
+                if e.path == self.home {
+                    "~".into()
+                } else if let Ok(relative) = e.path.strip_prefix(&self.home) {
+                    Path::new("~").join(relative).to_string_lossy().into_owned()
+                } else {
+                    e.path.to_string_lossy().into_owned()
+                }
             } else {
-                e.path.file_name().unwrap_or_default()
+                e.path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
             };
             let size = if e.folder {
                 ">".into()
@@ -135,7 +147,7 @@ impl Browser {
             } else {
                 format!("{} KiB", e.size.div_ceil(1024))
             };
-            result.push((label.to_string_lossy().into_owned(), size));
+            result.push((label, size));
         }
         if self.offset + PAGE < self.entries.len() {
             result.push(row(t::NEXT_PAGE));
