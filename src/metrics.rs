@@ -8,6 +8,15 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+/// Verify that a performance run actually decoded replacement textures.
+/// Count once at shutdown, outside the timed loop.
+pub fn texture_summary(pack: Option<&zakuro_gpu::pack::Pack>) {
+    if let Some(pack) = pack {
+        let (indexed, decoded) = pack.counts();
+        println!("texture_keys={indexed} decoded={decoded}");
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub enum Scene {
     Field,
