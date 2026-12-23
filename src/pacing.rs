@@ -266,6 +266,17 @@ pub struct Cadence {
     pub scanout: Scanout,
 }
 
+pub fn steam_deck() -> bool {
+    if std::env::var("SteamDeck").as_deref() == Ok("1") {
+        return true;
+    }
+    // Desktop launches outside Steam may have no SteamDeck environment flag.
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string("/sys/class/dmi/id/product_name")
+            .is_ok_and(|s| matches!(s.trim(), "Jupiter" | "Galileo"))
+        && std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").is_ok_and(|s| s.trim() == "Valve")
+}
+
 impl Cadence {
     pub fn new(hz: f32) -> Self {
         let period = Duration::from_secs_f64(1. / f64::from(hz)).min(STEP);
@@ -290,6 +301,17 @@ impl Cadence {
             "adaptive" => (None, false),
             _ => (Some(false), false),
         };
+    }
+
+    pub fn request_sample(&mut self, gpu: &mut zakuro_gpu::Gpu, fast: bool) {
+        if fast {
+            gpu.display_phase(None, Some(false));
+            return;
+        }
+        let paced = self.period.is_some();
+        let request = (!paced || self.pending == 0).then(|| paced && self.request());
+        let phase = self.sample_phase();
+        gpu.display_phase(phase, request);
     }
 
     pub fn sample_phase(&mut self) -> Option<f32> {
