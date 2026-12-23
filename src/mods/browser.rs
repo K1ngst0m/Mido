@@ -8,6 +8,42 @@ use std::{
 
 const PAGE: usize = 7;
 
+/// Inspect from a single open file. No second read from removable storage
+/// is necessary when the game also needs a private copy for extraction.
+/// The caller owns any partial output and drops it on cancellation.
+pub fn read_archive(
+    file: &mut fs::File,
+    len: u64,
+    mut copy: impl std::io::Write,
+    progress: &dyn Fn(u8) -> bool,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek};
+    file.rewind()?;
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut hash = Sha256::new();
+    let mut read = 0;
+    while read < len {
+        if !progress((read.saturating_mul(100) / len) as u8) {
+            return Err("Cancelled".into());
+        }
+        let n = file.read(&mut buffer)?;
+        read += n as u64;
+        if n == 0 || read > len {
+            return Err("File changed during import".into());
+        }
+        hash.update(&buffer[..n]);
+        copy.write_all(&buffer[..n])?;
+    }
+    if file.read(&mut buffer[..1])? != 0 {
+        return Err("File changed during import".into());
+    }
+    if !progress(100) {
+        return Err("Cancelled".into());
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 #[derive(Clone)]
 struct Entry {
     path: PathBuf,
@@ -238,6 +274,32 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archive_progress_is_cancellable_and_rejects_size_changes() -> Result<()> {
+        use std::cell::RefCell;
+        use std::io::Write;
+        let mut input = tempfile::tempfile()?;
+        let block = vec![7u8; 512 * 1024];
+        input.write_all(&block)?;
+        let mut out = Vec::new();
+        let n = block.len() as u64;
+        assert!(read_archive(&mut input, n, &mut out, &|pct| pct == 0).is_err());
+        assert_eq!(out.len(), block.len() / 2);
+        out.clear();
+        let observed = RefCell::new(vec![]);
+        let digest = read_archive(&mut input, n, &mut out, &|pct| {
+            observed.borrow_mut().push(pct);
+            true
+        })?;
+        assert_eq!(out, block);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(*observed.borrow(), [0, 50, 100]);
+        for wrong in [n - 1, n + 1] {
+            assert!(read_archive(&mut input, wrong, std::io::sink(), &|_| true).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn controller_browser_uses_only_explicitly_selected_paths() -> Result<()> {
         let root = tempfile::tempdir()?;

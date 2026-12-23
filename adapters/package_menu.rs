@@ -2,7 +2,10 @@
 // state machine owns the ordered set of edits until an explicit restart.
 use crate::i18n as label;
 use mido::mods::browser::{Browser, Pick};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    mpsc, Arc, Mutex,
+};
 
 enum Inspected {
     Package(Manifest, Source),
@@ -11,7 +14,13 @@ enum Inspected {
 }
 
 type ReadResult = std::result::Result<Inspected, String>;
-type Reader = Arc<Mutex<mpsc::Receiver<ReadResult>>>;
+#[derive(Clone)]
+struct Reader {
+    name: String,
+    receiver: Arc<Mutex<mpsc::Receiver<ReadResult>>>,
+    progress: Arc<AtomicU8>,
+    shown: u8,
+}
 
 #[derive(Clone)]
 enum Source {
@@ -126,6 +135,12 @@ impl Selection {
     }
 
     pub fn review(&self) -> Option<(String, String)> {
+        if let Panel::Reading(job) = &self.panel {
+            return Some((
+                job.name.clone(),
+                format!("{}  {}%", label::READING, job.shown),
+            ));
+        }
         let Panel::Review(e) = &self.panel else {
             return None;
         };
@@ -153,7 +168,11 @@ impl Selection {
         } else if self.failure.is_some() || self.loaded.as_ref().is_some_and(|s| !s.contains(id)) {
             label::SKIPPED
         } else {
-            label::ON
+            if self.loaded.is_some() {
+                label::MOD_NOW
+            } else {
+                label::ON
+            }
         };
         let edit = self.edits.iter().find(|e| e.id == id);
         let version = edit.map(|e| &e.version).or_else(|| self.versions.get(id));
@@ -320,13 +339,28 @@ impl Selection {
     pub fn import_file(&mut self, data: &Path, path: PathBuf) -> Result<PackageAction> {
         let data = data.to_owned();
         let (sender, receiver) = mpsc::channel();
-        let reader = Arc::new(Mutex::new(receiver));
-        let weak = Arc::downgrade(&reader);
+        let reader = Reader {
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            receiver: Arc::new(Mutex::new(receiver)),
+            progress: Arc::new(AtomicU8::new(0)),
+            shown: 0,
+        };
+        let weak = Arc::downgrade(&reader.progress);
         std::thread::Builder::new()
             .name("mod-reader".into())
             .spawn(move || {
-                let result = Self::inspect(&data, path, &|| weak.strong_count() == 0)
-                    .map_err(|e| e.to_string());
+                let result = Self::inspect(&data, path, &|percent| {
+                    let Some(progress) = weak.upgrade() else {
+                        return false;
+                    };
+                    progress.store(percent, Ordering::Relaxed);
+                    true
+                })
+                .map_err(|e| e.to_string());
                 let _ = sender.send(result);
             })?;
         self.panel = Panel::Reading(reader);
@@ -334,11 +368,16 @@ impl Selection {
     }
 
     pub fn poll_file(&mut self) -> Option<Result<PackageAction>> {
-        let Panel::Reading(job) = &self.panel else {
+        let Panel::Reading(job) = &mut self.panel else {
             return None;
         };
-        let result = job.lock().unwrap().try_recv();
+        let result = job.receiver.lock().unwrap().try_recv();
         if matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            let percent = job.progress.load(Ordering::Relaxed);
+            if job.shown != percent {
+                job.shown = percent;
+                return Some(Ok(PackageAction::Focus(0)));
+            }
             return None;
         }
         self.panel = Panel::Manage;
@@ -351,8 +390,8 @@ impl Selection {
         })
     }
 
-    fn inspect(data: &Path, path: PathBuf, cancel: &dyn Fn() -> bool) -> Result<Inspected> {
-        use std::io::{Read, Seek};
+    fn inspect(data: &Path, path: PathBuf, progress: &dyn Fn(u8) -> bool) -> Result<Inspected> {
+        use std::io::Read;
         if path.is_dir() {
             return Ok(Inspected::Other(path));
         }
@@ -362,7 +401,7 @@ impl Selection {
             return Err("Choose a local file".into());
         }
         let other = |file| -> Result<Inspected> {
-            Ok(match inspect_extra(data, &path, file, cancel)? {
+            Ok(match inspect_extra(data, &path, file, progress)? {
                 Some(extra) => Inspected::Extra(extra),
                 None => Inspected::Other(path.clone()),
             })
@@ -400,27 +439,9 @@ impl Selection {
         if meta.len() > 512 << 20 {
             return Err("Expected a mod ZIP up to 512 MiB".into());
         }
-        file.rewind()?;
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0u8; 256 * 1024];
-        let mut file = file.take(meta.len() + 1);
-        loop {
-            if cancel() {
-                return Err("Cancelled".into());
-            }
-            let n = file.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n]);
-        }
-        if file.limit() != 1 {
-            return Err("File changed during import".into());
-        }
-        Ok(Inspected::Package(
-            manifest,
-            Source::Zip(path, format!("{:x}", hash.finalize())),
-        ))
+        let digest =
+            mido::mods::browser::read_archive(&mut file, meta.len(), std::io::sink(), progress)?;
+        Ok(Inspected::Package(manifest, Source::Zip(path, digest)))
     }
 
     fn stage_edit(&mut self, edit: Edit) {

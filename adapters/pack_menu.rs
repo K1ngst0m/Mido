@@ -76,6 +76,11 @@ impl Manager {
         }
         .into()
     }
+    fn changing_pack(&self) -> Option<(&str, &str)> {
+        let previous = self.original.packs.iter().find(|p| p.enabled)?;
+        let next = self.draft.packs.get(self.index)?;
+        (next.enabled && next.name != previous.name).then_some((&previous.name, &next.name))
+    }
     pub fn hint(&self, screen: Screen, row: usize) -> &str {
         use Screen::*;
         match screen {
@@ -84,6 +89,13 @@ impl Manager {
             Source => t::PACK_PICK,
             Files => self.browser.hint(),
             Detail | Categories if self.draft.packs[self.index].incomplete_hd() => t::PACK_PARTS,
+            Detail | Categories | Apply
+                if self.draft.packs[self.index].enabled
+                    && self.draft.packs[self.index].selected() == 0 =>
+            {
+                t::MOD_EMPTY_PACK
+            }
+            Detail if self.changing_pack().is_some() => t::MOD_PACK_SWITCH,
             Detail if row == 2 => t::PACK_PREWARM_HELP,
             Detail => t::PACK_HELP,
             Apply | Remove => t::RESTARTING_DISCARDS_UNSAVED_PROGRESS,
@@ -98,6 +110,11 @@ impl Manager {
             return None;
         }
         let pack = &self.draft.packs[self.index];
+        if screen == Screen::Apply {
+            if let Some((from, to)) = self.changing_pack() {
+                return Some((format!("{}  {from}", t::OFF), format!("{}  {to}", t::ON)));
+            }
+        }
         let total: usize = pack.counts.values().sum();
         let size = if pack.bytes >= 1 << 30 {
             format!("{:.2} GiB", pack.bytes as f64 / (1u64 << 30) as f64)
@@ -182,7 +199,19 @@ impl Manager {
                             pack.counts.len()
                         ),
                     ),
-                    (t::PACK_PREWARM.into(), on(pack.prewarm).into()),
+                    (
+                        t::PACK_PREWARM.into(),
+                        if self
+                            .original
+                            .packs
+                            .get(self.index)
+                            .is_some_and(|p| p.prewarm != pack.prewarm)
+                        {
+                            format!("{} > {}", on(!pack.prewarm), on(pack.prewarm))
+                        } else {
+                            on(pack.prewarm).into()
+                        },
+                    ),
                     (
                         t::APPLY_AND_RESTART.into(),
                         if self.draft != self.original {
@@ -206,7 +235,18 @@ impl Manager {
                     .map(|(k, n)| {
                         (
                             format!("{}   ({n})", k.label()),
-                            on(!pack.disabled.contains(k)).into(),
+                            if let Some(before) = self.original.packs.get(self.index).filter(|p| {
+                                p.counts.contains_key(k)
+                                    && p.disabled.contains(k) != pack.disabled.contains(k)
+                            }) {
+                                format!(
+                                    "{} > {}",
+                                    on(!before.disabled.contains(k)),
+                                    on(!pack.disabled.contains(k))
+                                )
+                            } else {
+                                on(!pack.disabled.contains(k)).into()
+                            },
                         )
                     })
                     .collect();

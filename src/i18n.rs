@@ -122,6 +122,9 @@ catalog! {
     MOD_BUILTIN_HINT => "Included with this game. Review before adding.", "付属のMODを確認して追加します。", "游戏自带的模组，确认后添加。";
     MOD_INACTIVE => "Installed, inactive", "未使用", "已安装，未生效";
     MOD_SKIPPED_LOCALE => "Skipped for the current text language.", "現在の言語では使用しません。", "当前文本语言与此模组不匹配。";
+    MOD_NO_CHANGE => "Previous settings kept", "変更は保存されていません", "已保留原配置";
+    MOD_PACK_SWITCH => "Only one base pack can be active. The previous pack stays installed.", "基本パックは1つのみ有効です。以前のパックも残ります。", "基础包只能启用一个，原有包会保留。";
+    MOD_EMPTY_PACK => "All categories are off. No replacements will be used.", "全分類が無効のため、置き換えはありません。", "所有分类已关闭，此包不会替换贴图。";
     MOD_PENDING_HINT => "Only applied changes are saved. Go back to discard.", "適用した変更のみ保存します。戻ると取り消します。", "仅保存已应用的更改，返回将放弃更改。";
     IV_INSTALL_MOD => "Install mod", "MODをインストール", "安装模组";
     IV_MOD_PACKAGES => "Mod packages", "MODパッケージ", "模组包";
