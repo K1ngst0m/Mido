@@ -233,8 +233,7 @@ impl<'a> Update<'a> {
         if !target.try_exists()? {
             fs::write(content.join(MARKER), &directory)?;
             fs::rename(&content, &target)?;
-            self.batch
-                .created(target.clone(), MARKER, directory.clone());
+            self.batch.created(target.clone(), directory.clone())?;
         } else if !target.symlink_metadata()?.is_dir()
             || fs::read(target.join("mod.toml"))? != fs::read(content.join("mod.toml"))?
         {
@@ -269,8 +268,7 @@ impl<'a> Update<'a> {
         let mut stage = tempfile::NamedTempFile::new_in(&mods)?;
         stage.write_all(toml::to_string_pretty(&self.next)?.as_bytes())?;
         stage.as_file().sync_all()?;
-        self.batch.protect(&path)?;
-        stage.persist(path)?;
+        self.batch.publish(&path, stage)?;
         for old in &self.before.packages {
             if !self
                 .next
@@ -280,9 +278,8 @@ impl<'a> Update<'a> {
             {
                 self.batch.retire(
                     mods.join("packages").join(&old.directory),
-                    MARKER,
                     old.directory.clone(),
-                );
+                )?;
             }
         }
         Ok(())
@@ -311,8 +308,8 @@ pub fn install_into(
 
 #[cfg(test)]
 pub fn install(data: &Path, archive: Option<&Path>, extras: &[String]) -> Result<()> {
-    let mut batch = Batch::default();
+    let mut batch = Batch::new(data);
     install_into(data, None, archive, extras, &mut batch)?;
-    batch.finish();
+    batch.finish()?;
     Ok(())
 }

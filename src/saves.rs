@@ -26,7 +26,16 @@ impl Session {
                 data.display()
             )
         })?;
+        crate::mods::transaction::recover_locked(data)?;
         Ok(Self { _lock: f })
+    }
+    /// Startup reads preferences before opening the game session. Only
+    /// take an early lock if an interrupted update needs recovery.
+    pub fn recover_mods(data: &Path) -> Result<()> {
+        if crate::mods::transaction::interrupted(data)? {
+            drop(Self::lock(data)?);
+        }
+        Ok(())
     }
     pub fn acquire(data: &Path) -> Result<Self> {
         let session = Self::lock(data)?;

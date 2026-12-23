@@ -588,7 +588,7 @@ impl Menu {
                     tx.draft = tx.original.clone();
                     tx.draft.packs.remove(i);
                 }
-                let mut batch = mido::mods::transaction::Batch::default();
+                let mut batch = mido::mods::transaction::Batch::new(&self.data);
                 let result = tx
                     .draft
                     .publish(&self.data, &tx.original, tx.stage.take(), &mut batch)

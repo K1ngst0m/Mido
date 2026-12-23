@@ -161,7 +161,7 @@ impl Selection {
         let source = options.data.join("profile.toml");
         let source = options.profile.as_deref().unwrap_or(&source);
         self.check(&Self::reload(&options.data, source)?)?;
-        let mut batch = Batch::default();
+        let mut batch = Batch::new(&options.data);
         if self.edits.is_empty() && self.order.is_empty() {
             Active::verify_plan(options, &self.catalog, Some(self))?;
         } else {
@@ -202,8 +202,7 @@ impl Selection {
         let mut stage = tempfile::NamedTempFile::new_in(dir)?;
         stage.write_all(toml::to_string(&self.staged)?.as_bytes())?;
         stage.as_file().sync_all()?;
-        batch.protect(&self.file)?;
-        stage.persist(&self.file)?;
+        batch.publish(&self.file, stage)?;
         Ok(())
     }
     pub(super) fn check(&self, current: &Self) -> Result<()> {

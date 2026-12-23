@@ -181,9 +181,9 @@ impl Library {
     /// retiring a generation. No paths supplied by the player are deleted.
     #[cfg(test)]
     pub fn commit(&self, data: &Path, previous: &Self, stage: Option<Staged>) -> Result<()> {
-        let mut batch = mido::mods::transaction::Batch::default();
+        let mut batch = mido::mods::transaction::Batch::new(data);
         self.publish(data, previous, stage, &mut batch)?;
-        batch.finish();
+        batch.finish()?;
         Ok(())
     }
 
@@ -201,18 +201,17 @@ impl Library {
         let mut file = tempfile::NamedTempFile::new_in(&base)?;
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
         file.as_file().sync_all()?;
-        batch.protect(&base.join("library.json"))?;
-        file.persist(base.join("library.json"))?;
         if let Some(s) = stage {
-            batch.created(s.temp.keep(), ".dagda", s.entry.digest);
+            batch.created(s.temp.keep(), s.entry.digest)?;
         }
+        batch.publish(&base.join("library.json"), file)?;
         for p in &previous.packs {
             if !self
                 .packs
                 .iter()
                 .any(|current| current.directory == p.directory)
             {
-                batch.retire(base.join(&p.directory), ".dagda", p.digest.clone());
+                batch.retire(base.join(&p.directory), p.digest.clone())?;
             }
         }
         Ok(())
@@ -221,9 +220,9 @@ impl Library {
 
 #[cfg(test)]
 fn install_pack(data: &Path, path: &Path) -> Result<()> {
-    let mut batch = mido::mods::transaction::Batch::default();
+    let mut batch = mido::mods::transaction::Batch::new(data);
     install_into(data, path, &mut batch)?;
-    batch.finish();
+    batch.finish()?;
     Ok(())
 }
 
