@@ -314,6 +314,17 @@ impl Pack {
         (self.materials.len(), self.materials.values().filter(|m| m.decoded.load(Ordering::Relaxed)).count())
     }
 
+    /// Count only the winning keys from this installation. An overlay
+    /// may replace a base key or contribute additional independent artwork.
+    pub fn counts_in(&self, directory: &Path) -> (usize, usize) {
+        let mut found = (0, 0);
+        for m in self.materials.values().filter(|m| m.path.starts_with(directory)) {
+            found.0 += 1;
+            found.1 += usize::from(m.decoded.load(Ordering::Relaxed));
+        }
+        found
+    }
+
     /// the picture replacing a texture of these bytes, format and size,
     /// w/ rows where the texture is laid out for the hash when the pack hashes them like Citra did
     /// the hash pack.json doesn't ask for gets tried too, packs carry Citra's pack.json made for the other one, or pictures of both

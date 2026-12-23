@@ -268,6 +268,7 @@ use std::sync::{Arc, Weak};
 #[derive(Default, Clone)]
 pub struct Live {
     directory: Option<String>,
+    folder: Option<PathBuf>,
     pack: Weak<Pack>,
 }
 impl Live {
@@ -280,12 +281,21 @@ impl Live {
         if self.directory.as_ref() != Some(&entry.directory) {
             return None;
         }
-        self.pack.upgrade().map(|p| p.counts())
+        let pack = self.pack.upgrade()?;
+        let counts = self
+            .folder
+            .as_ref()
+            .map_or_else(|| pack.counts(), |path| pack.counts_in(path));
+        (counts.0 > 0).then_some(counts)
     }
 
     #[allow(dead_code)] // IV mounts a second, independent button overlay.
-    pub fn bind(&mut self, entry: &Entry, pack: &Arc<Pack>) {
-        self.directory = Some(entry.directory.clone());
+    pub fn bind(&mut self, data: &Path, entry: Option<&Entry>, pack: &Arc<Pack>) {
+        self.directory = entry.map(|e| e.directory.clone());
+        self.folder = self.directory.as_ref().map(|d| root(data).join(d));
         self.pack = Arc::downgrade(pack);
+        if entry.is_some_and(|e| self.counts(e).is_none()) {
+            *self = Self::default();
+        }
     }
 }

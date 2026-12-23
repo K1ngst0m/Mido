@@ -289,3 +289,31 @@ fn distinguish_both_incomplete_hd_exports_from_custom_fonts() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn an_overlay_does_not_count_as_mounted_base_art() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().join("profile");
+    let archive = tmp.path().join("art.zip");
+    let image = png();
+    zip(&archive, &[(DEMON, &image), (FONT, &image)])?;
+    install_pack(&data, &archive)?;
+    let lib = Library::read(&data)?;
+    let entry = &lib.packs[0];
+    let overlay = tmp.path().join("icons");
+    fs::create_dir_all(&overlay)?;
+    fs::write(overlay.join("tex1_8x8_BB_0.png"), &image)?;
+    fs::write(overlay.join("tex1_8x8_DD_0.png"), &image)?;
+    let mut live = Live::default();
+    let mut base = entry.open_with(&data, None).unwrap();
+    base.overlay(Pack::open(&overlay).unwrap());
+    let mixed = Arc::new(base);
+    live.bind(&data, Some(entry), &mixed);
+    assert_eq!(mixed.counts(), (3, 0));
+    assert_eq!(live.counts(entry), Some((1, 0)));
+    let buttons = Arc::new(Pack::open(&overlay).unwrap());
+    live.bind(&data, Some(entry), &buttons);
+    assert!(live.mounted().is_none());
+    assert_eq!(live.counts(entry), None);
+    Ok(())
+}

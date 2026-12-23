@@ -108,16 +108,16 @@ impl Manager {
         let right = if screen == Screen::Detail {
             if let Some((keys, n)) = live {
                 format!("{} {keys}   {} {n}", t::PACK_INDEXED, t::PACK_LOADED)
+            } else if pack.enabled {
+                t::MOD_INACTIVE.into()
             } else {
-                size.clone()
+                t::OFF.into()
             }
         } else {
             pack.name.clone()
         };
         let mut left = format!("{} {} / {total}", t::PACK_COUNT, pack.selected());
-        if screen != Screen::Detail || live.is_some() {
-            left.push_str(&format!("   {size}"))
-        }
+        left.push_str(&format!("   {size}"));
         Some((left, right))
     }
     pub fn rows(&self, screen: Screen) -> Vec<(String, String)> {
@@ -158,7 +158,19 @@ impl Manager {
             Detail => {
                 let pack = &self.draft.packs[self.index];
                 let mut v = vec![
-                    (t::PACK_ACTIVE.into(), on(pack.enabled).into()),
+                    (
+                        t::PACK_ACTIVE.into(),
+                        if self
+                            .original
+                            .packs
+                            .get(self.index)
+                            .is_some_and(|p| p.enabled != pack.enabled)
+                        {
+                            format!("{} > {}", on(!pack.enabled), on(pack.enabled))
+                        } else {
+                            on(pack.enabled).into()
+                        },
+                    ),
                     (
                         t::PACK_CATEGORIES.into(),
                         format!(
