@@ -5,11 +5,14 @@ mod install;
 pub mod logic;
 mod selection;
 use crate::{Options, Result};
+#[cfg(test)]
+pub use install::install;
+pub use install::install_into;
 pub(crate) use mido::mods::charset;
+use mido::mods::transaction::Batch;
 use mido::mods::{
     archive, claim, code, language, local, message, model, original, safe_path, Manifest, Profile,
 };
-pub use install::install;
 pub use selection::Selection;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -48,6 +51,7 @@ impl Active {
                     && !options.console =>
             {
                 log::error!("Mod profile could not load: {err}");
+                clear_receipt(&options.data)?;
                 // Drop all artifacts and isolate loose overrides as in safe mode. The
                 // desktop stops before the first tick to let the player decide.
 
@@ -62,7 +66,33 @@ impl Active {
             other => other,
         }
     }
-    fn load_inner(options: &Options, trial: Option<&Selection>) -> Result<Self> {
+    fn verify_plan(
+        options: &Options,
+        catalog: &install::Catalog,
+        choices: Option<&Selection>,
+    ) -> Result<()> {
+        if options.safe_mode {
+            return Err("Restart without safe mode to manage mods.".into());
+        }
+        // Keep the running game's codec and scripts thread-local. Trial loads
+        // build a throwaway overlay and never publish a receipt or donor cache.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    Self::load_inner(options, Some((catalog, choices)))
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                })
+                .join()
+                .map_err(|_| "Mod verification failed")?
+        })?;
+        Ok(())
+    }
+
+    fn load_inner(
+        options: &Options,
+        trial: Option<(&install::Catalog, Option<&Selection>)>,
+    ) -> Result<Self> {
         let mut font_installed = false;
         let mut matched_locale = built_in_locale(&options.prefs.text_locale);
         let mut language_files = 0usize;
@@ -73,7 +103,11 @@ impl Active {
         let localized = localized(&options.prefs);
         let installed = if !options.safe_mode && options.profile.is_none() && use_installed(options)
         {
-            install::Catalog::read(&options.data)?
+            if let Some((catalog, _)) = trial {
+                catalog.clone()
+            } else {
+                install::Catalog::read(&options.data)?
+            }
         } else {
             install::Catalog::default()
         };
@@ -85,12 +119,19 @@ impl Active {
             && options.profile.is_none()
             && !path.exists()
         {
+            result.selection = Selection::read(&options.data, path, &[], &installed)?;
+            if !options.verify {
+                clear_receipt(&options.data)?;
+            }
             return Ok(result);
         }
         let temp = tempfile::Builder::new().prefix("mido-").tempdir()?;
         let files = zakuro_core::mods::dir(temp.path(), TITLE).join("romfs");
         result.temp = Some(temp);
         if options.safe_mode {
+            if !options.verify {
+                clear_receipt(&options.data)?;
+            }
             println!("Ignoring all content overrides");
             return Ok(result);
         }
@@ -110,8 +151,11 @@ impl Active {
         if options.profile.is_none() {
             result.textures.get_or_insert_with(Default::default);
         }
-        if !built_in || !installed.packages.is_empty() {
-            result.selection = Selection::read(&options.data, path, &plan.packages, &installed)?;
+        result.selection = Selection::read(&options.data, path, &plan.packages, &installed)?;
+        if options.profile.is_some() || !use_installed(options) {
+            result.selection.external();
+        }
+        if !installed.packages.is_empty() {
             for pkg in &installed.packages {
                 if plan.packages.contains(&pkg.id) {
                     return Err(format!("{} is also in profile.toml", pkg.id).into());
@@ -119,10 +163,10 @@ impl Active {
                 plan.packages.push(pkg.id.clone());
             }
         }
-        if let Some(proposed) = trial {
-            proposed.check(&result.selection)?;
-        }
-        trial.unwrap_or(&result.selection).filter(&mut plan);
+        trial
+            .and_then(|(_, proposed)| proposed)
+            .unwrap_or(&result.selection)
+            .filter(&mut plan);
         let root = if built_in {
             options.data.clone()
         } else {
@@ -134,6 +178,7 @@ impl Active {
         let title = Title::load(&options.game)?;
         let mut digest = Sha256::new();
         let mut active = BTreeSet::new();
+        let mut conflicts = BTreeMap::new();
         let mut owners = BTreeMap::new();
         let mut content = BTreeMap::<String, Vec<u8>>::new();
         let mut members = BTreeMap::new();
@@ -184,6 +229,7 @@ impl Active {
             {
                 return Err(format!("Incompatible manifest for {id}").into());
             }
+            result.selection.version(id, &m.version);
             if m.language
                 .as_ref()
                 .is_some_and(|s| s.locale != options.prefs.text_locale)
@@ -195,10 +241,14 @@ impl Active {
                     return Err(format!("{id} requires {dep} earlier in load order").into());
                 }
             }
+            if let Some(other) = conflicts.get(id) {
+                return Err(format!("{other} conflicts with {id}").into());
+            }
             for dep in &m.conflicts {
-                if plan.packages.contains(dep) {
+                if active.contains(dep) || id == dep {
                     return Err(format!("{id} conflicts with {dep}").into());
                 }
+                conflicts.insert(dep.clone(), id);
             }
             // Whole files, archive members, scripts and patches can change
             // progression. Table mirrors validate layout only, not values.
@@ -368,6 +418,7 @@ impl Active {
             digest.update(path.as_bytes());
             digest.update(Sha256::digest(&data));
         }
+        result.selection.set_loaded(&active);
         let hash = format!("{:x}", digest.finalize());
         println!("mod_profile={hash}");
         if !options.verify && trial.is_none() {
@@ -375,6 +426,7 @@ impl Active {
             let receipt = serde_json::json!({
                 "sha256":hash,
                 "packages":plan.packages.iter().filter(|id|active.contains(*id)).collect::<Vec<_>>(),
+                "versions":result.selection.loaded_versions(),
                 "owners":owners,
                 "language":{
                     "voice":voice(&options.prefs),
@@ -395,6 +447,14 @@ impl Active {
         Ok(result)
     }
 }
+fn clear_receipt(data: &Path) -> Result<()> {
+    match fs::remove_file(data.join("loaded-mods.json")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -180,6 +180,19 @@ impl Library {
     /// The game session lock serializes writers. Publish the new index before
     /// retiring a generation. No paths supplied by the player are deleted.
     pub fn commit(&self, data: &Path, previous: &Self, stage: Option<Staged>) -> Result<()> {
+        let mut batch = mido::mods::transaction::Batch::default();
+        self.publish(data, previous, stage, &mut batch)?;
+        batch.finish();
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        data: &Path,
+        previous: &Self,
+        stage: Option<Staged>,
+        batch: &mut mido::mods::transaction::Batch,
+    ) -> Result<()> {
         if Self::read(data)? != *previous {
             return Err("Texture packs changed on disk. Reopen the menu.".into());
         }
@@ -187,9 +200,10 @@ impl Library {
         let mut file = tempfile::NamedTempFile::new_in(&base)?;
         serde_json::to_writer_pretty(file.as_file_mut(), self)?;
         file.as_file().sync_all()?;
+        batch.protect(&base.join("library.json"))?;
         file.persist(base.join("library.json"))?;
         if let Some(s) = stage {
-            let _ = s.temp.keep();
+            batch.created(s.temp.keep(), ".dagda", s.entry.digest);
         }
         for p in &previous.packs {
             if !self
@@ -197,21 +211,26 @@ impl Library {
                 .iter()
                 .any(|current| current.directory == p.directory)
             {
-                let dir = base.join(&p.directory);
-                if !dir.is_symlink()
-                    && fs::read_to_string(dir.join(".dagda")).ok().as_ref() == Some(&p.digest)
-                {
-                    if let Err(e) = fs::remove_dir_all(&dir) {
-                        log::warn!("Could not remove old texture pack: {e}")
-                    }
-                }
+                batch.retire(base.join(&p.directory), ".dagda", p.digest.clone());
             }
         }
         Ok(())
     }
 }
 
-pub fn install_pack(data: &Path, path: &Path) -> Result<()> {
+#[cfg(test)]
+fn install_pack(data: &Path, path: &Path) -> Result<()> {
+    let mut batch = mido::mods::transaction::Batch::default();
+    install_into(data, path, &mut batch)?;
+    batch.finish();
+    Ok(())
+}
+
+pub fn install_into(
+    data: &Path,
+    path: &Path,
+    batch: &mut mido::mods::transaction::Batch,
+) -> Result<()> {
     let prev = Library::read(data)?;
     let mut last = 0;
     let st = stage(data, path, |n| {
@@ -241,7 +260,7 @@ pub fn install_pack(data: &Path, path: &Path) -> Result<()> {
         pack.selected(),
         pack.counts.values().sum::<usize>()
     );
-    next.commit(data, &prev, Some(st))
+    next.publish(data, &prev, Some(st), batch)
 }
 
 use std::sync::{Arc, Weak};

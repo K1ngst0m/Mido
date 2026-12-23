@@ -5,17 +5,17 @@ use super::*;
 use serde::Serialize;
 use std::io::{self, Read, Write};
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Catalog {
     #[serde(default)]
     pub packages: Vec<Package>,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Package {
     pub id: String,
-    version: String,
+    pub version: String,
     directory: String,
 }
 impl Catalog {
@@ -106,84 +106,213 @@ fn unpack(file: fs::File, dest: &Path) -> Result<PathBuf> {
     manifest.ok_or_else(|| "Expected a package containing mod.toml".into())
 }
 
-pub fn install(data: &Path, archive: Option<&Path>, extras: &[String]) -> Result<()> {
-    let mods = data.join("mods");
-    let packages = mods.join("packages");
-    fs::create_dir_all(&packages)?;
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(mods.join(".install.lock"))?;
-    lock.try_lock()?;
-    let mut list = Catalog::read(data)?;
-    let profile = data.join("profile.toml");
-    let manual = if profile.try_exists()? {
-        toml::from_str::<Profile>(&fs::read_to_string(profile)?)?.packages
-    } else {
-        vec![]
-    };
-    if let Some(path) = archive {
-        stage(&packages, fs::File::open(path)?, &manual, &mut list)?;
+const MARKER: &str = ".mido-install";
+
+pub(super) fn check_manifest(m: &Manifest) -> Result<()> {
+    identifier(&m.id)?;
+    if m.api != 1
+        || m.code_sha256 != CODE_SHA
+        || m.version.trim().is_empty()
+        || m.version.len() > 128
+        || m.version.chars().any(char::is_control)
+    {
+        return Err(format!("Choose an API 1 mod for {TITLE_NAME}").into());
     }
-    for name in extras {
-        // A repeat setup or upgrade must not replace a user's package.
-        if !manual.contains(name) && !list.packages.iter().any(|p| p.id == *name) {
-            stage(
-                &packages,
-                super::bundled::bundled(name)?,
-                &manual,
-                &mut list,
-            )?;
+    for id in m.requires.iter().chain(&m.conflicts).chain(&m.overrides) {
+        identifier(id)?;
+        if id == &m.id {
+            return Err(format!("{} cannot reference itself", m.id).into());
         }
     }
-    let mut stage = tempfile::NamedTempFile::new_in(&mods)?;
-    stage.write_all(toml::to_string_pretty(&list)?.as_bytes())?;
-    stage.as_file().sync_all()?;
-    stage.persist(mods.join("installed.toml"))?;
-    println!(
-        "Installed packages: {}. Manage them in the Mods menu.",
-        list.packages.len()
-    );
     Ok(())
 }
 
-fn stage(packages: &Path, mut file: fs::File, manual: &[String], list: &mut Catalog) -> Result<()> {
-    use std::io::Seek;
-    file.rewind()?;
-    if !file.metadata()?.is_file() || file.metadata()?.len() > 512 << 20 {
-        return Err("Expected a mod ZIP up to 512 MiB".into());
+/// Check the unpacked package even when it is currently disabled, its locale
+/// is not selected or a standalone import has no cartridge available.
+fn check_files(root: &Path, m: &Manifest) -> Result<()> {
+    if !ARCHIVE && !m.archive.is_empty() {
+        return Err("This title has no SDDS4G archive. Use [files] instead.".into());
     }
-    let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
-    let directory = format!("{:x}", hash.finalize());
-    let target = packages.join(&directory);
-    file.rewind()?;
-    let tmp = tempfile::tempdir_in(&packages)?;
-    let content = unpack(file, tmp.path())?;
-    let manifest: Manifest = toml::from_str(&fs::read_to_string(content.join("mod.toml"))?)?;
-    identifier(&manifest.id)?;
-    if manifest.api != 1 || manifest.code_sha256 != CODE_SHA || manifest.version.trim().is_empty() {
-        return Err(format!("Choose an API 1 mod for {TITLE_NAME}").into());
+    for path in m
+        .files
+        .keys()
+        .chain(m.archive.keys())
+        .chain(m.models.keys())
+        .chain(m.models.values())
+    {
+        safe_path(path)?;
     }
-    if manual.contains(&manifest.id) {
-        return Err(format!("{} is already in profile.toml", manifest.id).into());
+    for path in m
+        .files
+        .values()
+        .chain(m.archive.values())
+        .chain(m.code_patch.iter())
+    {
+        safe_path(path)?;
+        if !root.join(path).is_file() {
+            return Err(format!("{} is missing {path}", m.id).into());
+        }
     }
-    let item = Package {
-        id: manifest.id,
-        version: manifest.version,
-        directory,
-    };
-    if !target.try_exists()? {
-        fs::rename(&content, &target)?;
-    } else if !target.symlink_metadata()?.is_dir() || !target.join("mod.toml").is_file() {
-        return Err("The installed package folder needs repair".into());
+    for path in [&m.battle_reward, &m.battle_experience, &m.skill_cost]
+        .into_iter()
+        .flatten()
+    {
+        let bytes = local(root, path)?;
+        logic::Rule::new(std::str::from_utf8(&bytes)?)?;
     }
-    let id = item.id.clone();
-    if let Some(old) = list.packages.iter_mut().find(|p| p.id == id) {
-        *old = item;
-    } else {
-        list.packages.push(item);
+    if let Some(spec) = &m.language {
+        language::collect(root, spec)?;
     }
+    if let Some(font) = &m.font {
+        charset::Codec::new(&font.alphabet)?;
+        ab_glyph::FontArc::try_from_vec(local(root, &font.file)?)
+            .map_err(|_| "Cannot decode package font")?;
+    }
+    Ok(())
+}
+
+pub(super) struct Update<'a> {
+    data: &'a Path,
+    batch: &'a mut Batch,
+    _lock: fs::File,
+    before: Catalog,
+    pub next: Catalog,
+    manual: Vec<String>,
+}
+
+impl<'a> Update<'a> {
+    pub fn begin(data: &'a Path, batch: &'a mut Batch) -> Result<Self> {
+        let mods = data.join("mods");
+        fs::create_dir_all(&mods)?;
+        let lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(mods.join(".install.lock"))?;
+        lock.try_lock()
+            .map_err(|_| "Another mod installation is in progress")?;
+        let before = Catalog::read(data)?;
+        let profile = data.join("profile.toml");
+        let manual = if profile.try_exists()? {
+            toml::from_str::<Profile>(&fs::read_to_string(profile)?)?.packages
+        } else {
+            vec![]
+        };
+        Ok(Self {
+            data,
+            batch,
+            _lock: lock,
+            next: before.clone(),
+            before,
+            manual,
+        })
+    }
+
+    pub fn stage(&mut self, mut file: fs::File) -> Result<Package> {
+        use std::io::Seek;
+        let packages = self.data.join("mods/packages");
+        fs::create_dir_all(&packages)?;
+        if !file.metadata()?.is_file() || file.metadata()?.len() > 512 << 20 {
+            return Err("Expected a mod ZIP up to 512 MiB".into());
+        }
+        file.rewind()?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        let directory = format!("{:x}", hash.finalize());
+        let target = packages.join(&directory);
+        file.rewind()?;
+        let tmp = tempfile::tempdir_in(&packages)?;
+        let content = unpack(file, tmp.path())?;
+        let manifest: Manifest = toml::from_str(&fs::read_to_string(content.join("mod.toml"))?)?;
+        check_manifest(&manifest)?;
+        if self.manual.contains(&manifest.id) {
+            return Err(format!("{} is already in profile.toml", manifest.id).into());
+        }
+        check_files(&content.canonicalize()?, &manifest)
+            .map_err(|e| format!("{}: {e}", manifest.id))?;
+        if !target.try_exists()? {
+            fs::write(content.join(MARKER), &directory)?;
+            fs::rename(&content, &target)?;
+            self.batch
+                .created(target.clone(), MARKER, directory.clone());
+        } else if !target.symlink_metadata()?.is_dir()
+            || fs::read(target.join("mod.toml"))? != fs::read(content.join("mod.toml"))?
+        {
+            return Err("The installed package folder needs repair".into());
+        }
+        self.batch.retain(&target);
+        let item = Package {
+            id: manifest.id,
+            version: manifest.version,
+            directory,
+        };
+        if let Some(old) = self.next.packages.iter_mut().find(|p| p.id == item.id) {
+            *old = item.clone();
+        } else {
+            self.next.packages.push(item.clone());
+        }
+        Ok(item)
+    }
+
+    pub fn publish(self, options: Option<&Options>, selection: Option<&Selection>) -> Result<()> {
+        if let Some(o) = options {
+            Active::verify_plan(o, &self.next, selection)?;
+        }
+        if self.before == self.next {
+            return Ok(());
+        }
+        if self.before != Catalog::read(self.data)? {
+            return Err("Mod packages changed on disk. Reopen the game first.".into());
+        }
+        let mods = self.data.join("mods");
+        let path = mods.join("installed.toml");
+        let mut stage = tempfile::NamedTempFile::new_in(&mods)?;
+        stage.write_all(toml::to_string_pretty(&self.next)?.as_bytes())?;
+        stage.as_file().sync_all()?;
+        self.batch.protect(&path)?;
+        stage.persist(path)?;
+        for old in &self.before.packages {
+            if !self
+                .next
+                .packages
+                .iter()
+                .any(|p| p.directory == old.directory)
+            {
+                self.batch.retire(
+                    mods.join("packages").join(&old.directory),
+                    MARKER,
+                    old.directory.clone(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn install_into(
+    data: &Path,
+    options: Option<&Options>,
+    archive: Option<&Path>,
+    extras: &[String],
+    batch: &mut Batch,
+) -> Result<()> {
+    let mut edit = Update::begin(data, batch)?;
+    if let Some(path) = archive {
+        edit.stage(fs::File::open(path)?)?;
+    }
+    for name in extras {
+        // A repeat setup or upgrade must not replace a user's package.
+        if !edit.manual.contains(name) && !edit.next.packages.iter().any(|p| p.id == *name) {
+            edit.stage(super::bundled::bundled(name)?)?;
+        }
+    }
+    edit.publish(options, None)
+}
+
+#[cfg(test)]
+pub fn install(data: &Path, archive: Option<&Path>, extras: &[String]) -> Result<()> {
+    let mut batch = Batch::default();
+    install_into(data, None, archive, extras, &mut batch)?;
+    batch.finish();
     Ok(())
 }

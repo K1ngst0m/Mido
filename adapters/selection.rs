@@ -13,6 +13,10 @@ struct Choices {
 pub struct Selection {
     file: PathBuf,
     packages: Vec<String>,
+    catalog: install::Catalog,
+    managed: bool,
+    loaded: Option<BTreeSet<String>>,
+    versions: BTreeMap<String, String>,
     original: Choices,
     staged: Choices,
     offset: usize,
@@ -49,6 +53,14 @@ impl Selection {
                 .cloned()
                 .chain(catalog.packages.iter().map(|p| p.id.clone()))
                 .collect(),
+            managed: source == data.join("profile.toml"),
+            catalog: catalog.clone(),
+            loaded: None,
+            versions: catalog
+                .packages
+                .iter()
+                .map(|p| (p.id.clone(), p.version.clone()))
+                .collect(),
             staged: original.clone(),
             original,
             offset: 0,
@@ -73,6 +85,26 @@ impl Selection {
         result.failure = Some(error);
         result
     }
+    pub(super) fn external(&mut self) {
+        self.managed = false;
+    }
+    pub(super) fn version(&mut self, id: &str, value: &str) {
+        self.versions.insert(id.to_owned(), value.to_owned());
+    }
+    pub(super) fn set_loaded(&mut self, active: &BTreeSet<String>) {
+        self.loaded = Some(active.clone());
+    }
+    pub(super) fn loaded_versions(&self) -> BTreeMap<&str, &str> {
+        self.loaded
+            .iter()
+            .flatten()
+            .filter_map(|id| {
+                self.versions
+                    .get(id)
+                    .map(|version| (id.as_str(), version.as_str()))
+            })
+            .collect()
+    }
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
     }
@@ -93,7 +125,12 @@ impl Selection {
         let enabled = self
             .packages
             .iter()
-            .filter(|id| !self.original.disabled.contains(*id))
+            .filter(|id| {
+                self.loaded.as_ref().map_or_else(
+                    || !self.original.disabled.contains(*id),
+                    |active| active.contains(*id),
+                )
+            })
             .count();
         format!("{enabled} / {count}")
     }
@@ -112,13 +149,30 @@ impl Selection {
         )];
         for id in self.packages.iter().skip(self.offset).take(PAGE) {
             v.push((
-                id.clone(),
-                if self.staged.disabled.contains(id) {
-                    crate::i18n::OFF
-                } else {
-                    crate::i18n::ON
-                }
-                .into(),
+                self.versions
+                    .get(id)
+                    .map_or_else(|| id.clone(), |v| format!("{id}  {v}")),
+                {
+                    let before = if self.original.disabled.contains(id) {
+                        crate::i18n::OFF
+                    } else if self.failure.is_some()
+                        || self.loaded.as_ref().is_some_and(|s| !s.contains(id))
+                    {
+                        crate::i18n::SKIPPED
+                    } else {
+                        crate::i18n::ON
+                    };
+                    if self.original.disabled.contains(id) != self.staged.disabled.contains(id) {
+                        let after = if self.staged.disabled.contains(id) {
+                            crate::i18n::OFF
+                        } else {
+                            crate::i18n::ON
+                        };
+                        format!("{before} > {after}")
+                    } else {
+                        before.into()
+                    }
+                },
             ));
         }
         if self.offset + PAGE < self.packages.len() {
@@ -154,28 +208,32 @@ impl Selection {
         plan.packages.retain(|p| !self.staged.disabled.contains(p));
     }
     pub fn apply(&self, options: &Options) -> Result<()> {
-        // Trial loads must not
-        // replace the current game's codec, receipt, hooks or generated files.
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    Active::load_inner(options, Some(self))
-                        .map(drop)
-                        .map_err(|e| e.to_string())
-                })
-                .join()
-                .map_err(|_| "Mod verification failed")?
-        })?;
+        let source = options.data.join("profile.toml");
+        let source = options.profile.as_deref().unwrap_or(&source);
+        self.check(&Self::reload(&options.data, source)?)?;
+        let mut batch = Batch::default();
+        Active::verify_plan(options, &self.catalog, Some(self))?;
+        self.save(&mut batch)?;
+        batch.finish();
+        Ok(())
+    }
+
+    fn save(&self, batch: &mut Batch) -> Result<()> {
+        if self.original.disabled == self.staged.disabled {
+            return Ok(());
+        }
         let dir = self.file.parent().ok_or("Invalid mod settings path")?;
         fs::create_dir_all(dir)?;
         let mut stage = tempfile::NamedTempFile::new_in(dir)?;
         stage.write_all(toml::to_string(&self.staged)?.as_bytes())?;
         stage.as_file().sync_all()?;
+        batch.protect(&self.file)?;
         stage.persist(&self.file)?;
         Ok(())
     }
     pub(super) fn check(&self, current: &Self) -> Result<()> {
         if current.file != self.file
+            || current.catalog != self.catalog
             || current.packages != self.packages
             || current.original.disabled != self.original.disabled
         {
@@ -198,7 +256,13 @@ mod tests {
         selection.toggle(9);
         selection.toggle(1);
         selection.toggle(2);
-        assert_eq!(selection.rows()[8], ("15".into(), crate::i18n::OFF.into()));
+        assert_eq!(
+            selection.rows()[8],
+            (
+                "15".into(),
+                format!("{} > {}", crate::i18n::ON, crate::i18n::OFF)
+            )
+        );
         let mut plan = Profile {
             packages: selection.packages.clone(),
             textures: None,

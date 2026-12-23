@@ -5,6 +5,7 @@ pub mod code;
 pub mod language;
 pub mod message;
 pub mod model;
+pub mod transaction;
 
 use crate::Result;
 use serde::Deserialize;
