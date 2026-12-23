@@ -276,6 +276,9 @@ pub fn stage(
     source: &Path,
     mut progress: impl FnMut(usize) -> bool,
 ) -> Result<Staged> {
+    if !progress(0) {
+        return Err("Cancelled".into());
+    }
     let base = root(data);
     fs::create_dir_all(&base)?;
     let selected = std::path::absolute(source)?;
@@ -283,6 +286,11 @@ pub fn stage(
     let managed = base.canonicalize()?;
     if managed.starts_with(&source) || source.starts_with(&managed) {
         return Err("Select a pack outside the managed texture directory.".into());
+    }
+    // The source can be a remote folder. Do not start an extraction if
+    // the user backed out while resolving it.
+    if !progress(0) {
+        return Err("Cancelled".into());
     }
     let temp = mido::mods::transaction::Staging::new(&base)?;
     let mut copy = CopyPack {

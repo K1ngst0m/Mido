@@ -125,6 +125,8 @@ fn rejected_updates_leave_the_library_and_saves_alone() -> Result<()> {
     fs::create_dir_all(&stale)?;
     let image = png();
     zip(&path, &[(DEMON, &image)])?;
+    assert!(stage(&data, &path, |_| false).is_err());
+    assert!(!root(&data).exists());
     install_pack(&data, &path)?;
     let current = Library::read(&data)?;
     assert!(stage(&data, &path, |_| false).is_err());
