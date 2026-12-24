@@ -20,6 +20,7 @@ use std::thread;
 
 use ash::vk;
 mod depth_scale;
+mod dialogue;
 mod display;
 mod staging;
 mod warm;
@@ -1177,6 +1178,7 @@ struct Texture {
 
 /// a texture pack's picture, drawn w/ for every texture it replaces
 struct Replaced {
+    glyphs: Option<Box<dialogue::Metrics>>,
     image: Image,
     bytes: u64,
     used: u64,
@@ -1814,6 +1816,7 @@ fn vertex_mode(properties: &vk::PhysicalDeviceProperties) -> (bool, Option<MeshW
 }
 
 pub struct Hardware {
+    pub(crate) dialogue: dialogue::Layout,
     display: display::Display,
     layered: bool,
     af: f32,
@@ -2216,6 +2219,7 @@ impl Hardware {
                 surfaces: Vec::new(),
                 textures: QuickMap::default(),
                 copies: QuickMap::default(),
+                dialogue: dialogue::Layout::default(),
                 replaced: HashMap::new(),
                 replaced_bytes: 0,
                 // half the GPU's own memory, up to 4 GiB, and a quarter (up to 2) of an integrated one's, which is the computer's
@@ -3345,7 +3349,8 @@ impl Hardware {
                 material.release();
                 self.waiting.remove(&hash);
                 self.replaced_bytes += bytes;
-                let replaced = Replaced { image, bytes, used: batch, width, height, levels: picture.levels.len() as u32 };
+                let glyphs = self.dialogue.measure(hash, &picture);
+                let replaced = Replaced { image, bytes, used: batch, width, height, glyphs, levels: picture.levels.len() as u32 };
                 let found = (replaced.image.view, replaced.smallest(size));
                 self.replaced.insert(hash, replaced);
                 Some(found)
@@ -4608,7 +4613,10 @@ impl Hardware {
             Geometry::Shaded(shading) => shading.viewport,
             Geometry::Placed { .. } => (0.0, 0.0, width, height),
         };
-        let y = y + raise as f32;
+        // The upper LCD is rotated. Moving only the viewport preserves
+        // texture coordinates, the scissor and the guest's pen and wrapping.
+        let shift = self.dialogue.shift(draw, &self.replaced, pass);
+        let y = y + raise as f32 + if flip { -shift } else { shift };
         let cull = match draw.geometry {
             Geometry::Shaded(shading) if shading.cull == 1 && !flip => vk::CullModeFlags::FRONT,
             Geometry::Shaded(shading) if shading.cull != 0 && !flip => vk::CullModeFlags::BACK,

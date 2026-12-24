@@ -101,6 +101,15 @@ enum State {
     Broken,
 }
 
+/// A game identifies only sheets used for Latin dialogue. The grid is in
+/// original texels. Return None for unrelated symbols sharing the page.
+pub struct DialogueSheet {
+    pub hash: u64,
+    pub size: (u32, u32),
+    pub pitch: (u32, u32),
+    pub ascii: fn(u32) -> Option<u8>,
+}
+
 /// a picture read, RGBA8 rows from the top, at its own size then at each half size down to a texel, one level after another
 pub struct Picture {
     pub width: u32,

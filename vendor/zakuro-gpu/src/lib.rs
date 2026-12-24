@@ -683,6 +683,10 @@ impl Gpu {
     ) {
         let start = std::time::Instant::now();
         self.resources.textures.begin_list();
+        #[cfg(feature = "vulkan")]
+        if let Some(hw) = &mut self.resources.hardware {
+            hw.dialogue.begin_list();
+        }
         if self.resources.hands_out() && memory.writes().is_some() {
             self.scout(memory, paddr, size);
         }
@@ -787,6 +791,17 @@ impl Gpu {
         let drawn = pack.is_some();
         self.resources.textures.set_pack(pack);
         drawn
+    }
+
+    /// Register the title's dialogue font grids before the first draw.
+    /// Only a high-resolution replacement actually bound by Vulkan qualifies.
+    pub fn set_dialogue_sheets(&mut self, sheets: &'static [pack::DialogueSheet]) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hw) = &mut self.resources.hardware {
+            hw.dialogue.sheets = sheets;
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = sheets;
     }
 
     /// is the 3D drawn on the host's GPU (enable_hardware_renderer worked) instead of in software
