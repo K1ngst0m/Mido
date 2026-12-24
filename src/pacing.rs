@@ -196,16 +196,19 @@ impl Playback {
         // we required at startup, including room for a device callback while
         // a new scene is being prepared.
         let error = (queued as f32 - self.target() as f32) / AUDIO_SAMPLE_RATE as f32;
-        self.adjustment += (error - self.adjustment) / 32.;
-        self.adjustment = self.adjustment.clamp(-0.01, 0.01);
-        // A proportional correction alone consumes part of the reserve
-        // permanently on a fast device. Learn its steady clock offset over
-        // several seconds. Stop integrating while the output is saturated.
-        let correction = self.adjustment + self.drift;
+        // A 60 Hz display and the guest periodically differ by one
+        // picture. Following that whole queue swing with the resampler
+        // makes sustained notes waver. Learn the device offset slowly
+        // inside one tick, recovering faster outside the normal swing.
+        self.adjustment += (error - self.adjustment) / 48.;
+        let tick = STEP.as_secs_f32();
+        let excess = self.adjustment - self.adjustment.clamp(-tick, tick);
+        let proportional = self.adjustment / 8. + excess / 2.;
+        let correction = proportional + self.drift;
         if correction.abs() < 0.01 || self.adjustment * correction < 0. {
-            self.drift = (self.drift + self.adjustment / 120.).clamp(-0.01, 0.01);
+            self.drift = (self.drift + self.adjustment * tick / 64.).clamp(-0.01, 0.01);
         }
-        1. + (self.adjustment + self.drift).clamp(-0.01, 0.01)
+        1. + (proportional + self.drift).clamp(-0.01, 0.01)
     }
     // Measure time through the actual present, excluding sleep, diagnostic
     // captures and disk writes. The game alternates heavy and light frames,
@@ -802,6 +805,23 @@ mod tests {
             playback.ratio(MAX_BUFFER);
         }
         assert_eq!(playback.ratio(MAX_BUFFER), 1.01);
+    }
+
+    #[test]
+    fn a_display_tick_of_queue_motion_does_not_bend_sustained_notes() {
+        let mut p = Playback::default();
+        let tick = AUDIO_SAMPLE_RATE as f32 * STEP.as_secs_f32();
+        let mut peak = 0.0f32;
+        for i in 0..3600 {
+            // Beat between the 60 Hz display and the guest, plus a
+            // callback stepping through different parts of a frame.
+            let beat = (i % 360) as f32 / 360. - 0.5;
+            let callback = ((i * 547) % 570) as f32 - 285.;
+            let queued = PREBUFFER as f32 + beat * tick + callback;
+            let ratio = p.ratio(queued.round() as usize);
+            peak = peak.max((ratio - 1.).abs());
+        }
+        assert!(peak < 0.0015, "peak playback rate error {peak}");
     }
 
     #[test]
