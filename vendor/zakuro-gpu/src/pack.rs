@@ -107,6 +107,9 @@ pub struct DialogueSheet {
     pub hash: u64,
     pub size: (u32, u32),
     pub pitch: (u32, u32),
+    /// The speaker strip has its own font and a different depth from the body.
+    /// Only match this row on the zero-depth plane when present.
+    pub speaker_line: Option<u16>,
     pub ascii: fn(u32) -> Option<u8>,
 }
 

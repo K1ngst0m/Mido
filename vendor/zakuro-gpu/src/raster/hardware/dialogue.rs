@@ -9,14 +9,90 @@ use std::collections::HashMap;
 pub(crate) struct Layout {
     pub(crate) sheets: &'static [DialogueSheet],
     last: Option<Pen>,
-    twin: f32,
+    twin: Adjustment,
 }
 
-#[derive(Clone, Copy, Debug)]
+// Distances in guest pixels. The upper LCD is rotated, so vertical
+// alignment changes the viewport's X axis, and tracking changes Y.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Adjustment {
+    pub left: f32,
+    pub rise: f32,
+    pub stretch: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 struct Ink {
     ch: u8,
     left: f32,
     right: f32,
+    rise: f32,
+    stretch: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bounds {
+    top: f32,
+    bottom: f32,
+}
+
+// Use the installed letters as references. Packs disagree on the baseline,
+// and matching the bounding box of a descender would pull it up into the line.
+fn align(cells: &mut [Option<Ink>], bounds: &[Bounds]) {
+    let samples = |letters: &[u8], bottom: bool| {
+        let mut values: Vec<_> = cells
+            .iter()
+            .zip(bounds)
+            .filter_map(|(ink, b)| {
+                let ch = ink.as_ref()?.ch;
+                letters
+                    .contains(&ch)
+                    .then_some(if bottom { b.bottom } else { b.top })
+            })
+            .collect();
+        if values.len() < 4 {
+            return None;
+        }
+        values.sort_unstable_by(f32::total_cmp);
+        Some(values[values.len() / 2])
+    };
+    const CAPS: &[u8] = b"ABDEFGHIKLMNPRTUVWXYZ";
+    const LOWER: &[u8] = b"acemnorsuvwxz";
+    let Some(base) = samples(b"EHIKLMNablmnru", true) else {
+        return;
+    };
+    let cap = samples(CAPS, false);
+    let lower = samples(LOWER, false);
+    for (cell, b) in cells.iter_mut().zip(bounds) {
+        let Some(ink) = cell else { continue };
+        let descender = b"gjpqy".contains(&ink.ch);
+        let target = match ink.ch {
+            b'Q' => continue,
+            b'A'..=b'Z' | b'b' | b'd' | b'f' | b'h' | b'i' | b'j' | b'k' | b'l' => cap,
+            b't' => None,
+            b'a'..=b'z' => lower,
+            _ => continue,
+        };
+        if descender {
+            if let Some(top) = target {
+                ink.rise = (b.top - top).clamp(-0.5, 0.5);
+            }
+            continue;
+        }
+        let rise = b.bottom - base;
+        if rise.abs() > 0.625 {
+            continue;
+        }
+        // Snap both edges when the height discrepancy is only a few HD
+        // texels. Leave distinct letter proportions and ascenders intact.
+        if let Some(top) = target {
+            let stretch = (base - top) / (b.bottom - b.top) - 1.;
+            if stretch.abs() <= 0.04 {
+                ink.stretch = stretch;
+            }
+        }
+        ink.rise = rise + ink.stretch * b.bottom;
+    }
 }
 
 pub(super) struct Metrics {
@@ -27,11 +103,11 @@ pub(super) struct Metrics {
 impl Layout {
     pub(crate) fn begin_list(&mut self) {
         self.last = None;
-        self.twin = 0.;
+        self.twin = Adjustment::default();
     }
 
     // Read the actual uploaded image once, including reconstructed cells.
-    // Keep only two bearings per letter when the CPU picture is released.
+    // Keep only small per-letter adjustments when the CPU picture is released.
     pub(super) fn measure(&self, hash: u64, image: &Picture) -> Option<Box<Metrics>> {
         let sheet = self.sheets.iter().find(|s| s.hash == hash)?;
         let (w, h) = sheet.size;
@@ -49,12 +125,18 @@ impl Layout {
         }
         let scale = image.width / w;
         let columns = w / dx;
-        let cells = (0..columns * (h / dy))
+        let count = columns * (h / dy);
+        let mut bounds = vec![Bounds::default(); count as usize];
+        let mut cells: Vec<_> = (0..count)
             .map(|i| {
                 let ch = (sheet.ascii)(i)?;
                 let x = (i % columns * dx + 1) * scale;
                 let y = (i / columns * dy + 1) * scale;
                 let (mut left, mut right) = ((dx - 1) * scale, 0);
+                let mut vertical = Bounds {
+                    top: dy as f32,
+                    bottom: 0.,
+                };
                 for row in y..y + (dy - 1) * scale {
                     let start = ((row * image.width + x) * 4) as usize;
                     let pixels = image
@@ -62,17 +144,22 @@ impl Layout {
                         .get(start..start + ((dx - 1) * scale * 4) as usize)?;
                     let solid = |rgba: &[u8]| rgba[3] >= 120;
                     if let Some(l) = pixels.chunks_exact(4).position(solid) {
+                        vertical.top = vertical.top.min((row - y) as f32 / scale as f32);
+                        vertical.bottom = (row + 1 - y) as f32 / scale as f32;
                         left = left.min(l as u32);
                         right = right.max(1 + pixels.chunks_exact(4).rposition(solid)? as u32);
                     }
                 }
+                bounds[i as usize] = vertical;
                 (right > left).then_some(Ink {
                     ch,
                     left: left as f32 / scale as f32,
                     right: right as f32 / scale as f32,
+                    ..Ink::default()
                 })
             })
             .collect();
+        align(&mut cells, &bounds);
         Some(Box::new(Metrics { sheet, cells }))
     }
 
@@ -81,9 +168,9 @@ impl Layout {
         draw: &Draw,
         replaced: &HashMap<u64, Replaced>,
         pass: Pass,
-    ) -> f32 {
+    ) -> Adjustment {
         if self.sheets.is_empty() {
-            return 0.;
+            return Adjustment::default();
         }
         // The interpolated pass follows its real draw, never typeset it twice.
         if pass == Pass::Twin {
@@ -110,14 +197,22 @@ impl Layout {
             Quad::read(draw)?.pen(sheet, metrics)
         })();
         let shift = match next {
-            Some(p) if p.width == 0. => 0., // a zero-width space draw may be culled entirely
-            Some(p) => self.place(p),
+            Some(p) if p.width == 0. => Adjustment::default(), // a zero-width space draw may be culled entirely
+            Some(p) => Adjustment {
+                left: self.place(p),
+                rise: p.ink.rise - (240. - p.line) * p.ink.stretch,
+                stretch: p.ink.stretch,
+            },
             None => {
                 self.last = None;
-                0.
+                Adjustment::default()
             }
         };
-        self.twin = if pass == Pass::Twinned { shift } else { 0. };
+        self.twin = if pass == Pass::Twinned {
+            shift
+        } else {
+            Adjustment::default()
+        };
         shift
     }
 
@@ -146,20 +241,28 @@ impl Layout {
 
 fn spacing(a: u8, b: u8, gap: f32) -> f32 {
     if gap >= 3.5 {
-        return 4.4;
+        return 4.1;
     }
+    // The tips of diagonals and overhangs leave more white space than
+    // two upright strokes at the same bounding-box distance.
     match (a, b) {
-        (b'y' | b'v' | b'w' | b'T' | b'V' | b'Y', b',' | b'.') => 0.15,
+        (b'y' | b'v' | b'w' | b'T' | b'V' | b'Y', b',' | b'.') => 0.42,
         (_, b',' | b'.' | b';' | b':') => 0.88,
-        (_, b'?' | b'!') => 1.15,
+        (_, b'?' | b'!') => 1.05,
         (b'\'', _) | (_, b'\'') => 1.,
+        (b'k' | b'K' | b'X' | b'x', b'e' | b'o' | b'c') => 0.78,
         (
             b't' | b'r' | b'f' | b'V' | b'W' | b'T' | b'y' | b'v' | b'w',
-            b'a' | b'e' | b'o' | b'u',
-        ) => 1.08,
-        (b'o' | b'e' | b'a', b'v' | b'w' | b'y') => 1.16,
-        (b'i' | b'l' | b'n' | b'h' | b'm' | b'u', b'i' | b'l' | b'n' | b'h' | b'm' | b'u') => 1.72,
-        _ => 1.48,
+            b'a' | b'c' | b'e' | b'o' | b'u',
+        ) => 1.,
+        (b'o' | b'e' | b'a', b'v' | b'w' | b'y') | (b'r', b't') => 1.08,
+        (b'o' | b'g' | b'e' | b'c', b'o' | b'a' | b'e') => 1.2,
+        (_, b'o' | b'd' | b'g' | b'e' | b'c') => 1.28,
+        (
+            b'a' | b'd' | b'i' | b'l' | b'n' | b'h' | b'm' | b'u',
+            b'i' | b'l' | b'n' | b'h' | b'm' | b'u' | b'k' | b'r',
+        ) => 1.56,
+        _ => 1.36,
     }
 }
 
@@ -231,7 +334,11 @@ impl Quad {
         let q = self;
         // Top-screen dialogue plane only. The same sheets are used for
         // portraits, battle statistics, location names and choice rows.
-        if (q.z - 0.80078125).abs() > 0.0001 || !(178.0..=224.0).contains(&q.line) {
+        if let Some(line) = sheet.speaker_line {
+            if q.z.abs() > 0.0001 || (q.line - line as f32).abs() > 0.01 {
+                return None;
+            }
+        } else if (q.z - 0.80078125).abs() > 0.0001 || !(178.0..=224.0).contains(&q.line) {
             return None;
         }
         let (w, h) = sheet.size;
@@ -254,6 +361,7 @@ impl Quad {
                 ch: 0,
                 left: 0.,
                 right: width,
+                ..Ink::default()
             });
         ink.right = ink.right.min(width);
         let scale = if width == 0. {
@@ -287,6 +395,7 @@ mod tests {
         hash: 1,
         size: (16, 8),
         pitch: (8, 8),
+        speaker_line: None,
         ascii: |i| (i == 0).then_some(b'y'),
     };
 
@@ -318,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn only_body_quads_on_the_font_grid_qualify() {
+    fn body_sheet_requires_the_dialogue_plane_and_grid() {
         let sample = |line, z, u| {
             Quad {
                 x: 50.,
@@ -349,6 +458,7 @@ mod tests {
                 ch,
                 left: 0.5,
                 right: 6.5,
+                ..Ink::default()
             },
             shift: 0.,
         }
@@ -397,5 +507,80 @@ mod tests {
         assert_eq!(layout.place(glyph(0, 68.)), shift);
         assert_eq!(layout.place(glyph(b'd', 77.)), shift);
         assert_eq!(layout.place(glyph(b'e', 112.)), 0.);
+    }
+
+    #[test]
+    fn speaker_sheet_ignores_body_and_other_zero_depth_text() {
+        let sheet = DialogueSheet {
+            speaker_line: Some(175),
+            ..SHEET
+        };
+        let at = |line, z| {
+            Quad {
+                x: 40.,
+                line,
+                z,
+                width: 7.,
+                u: 1. / 16.,
+                v: 1. / 8.,
+                du: 7. / 16.,
+                dv: 7. / 8.,
+            }
+            .pen(&sheet, None)
+        };
+        assert!(at(175., 0.).is_some());
+        assert!(at(175., 0.80078125).is_none());
+        assert!(at(190., 0.80078125).is_none());
+        assert!(at(174., 0.).is_none());
+    }
+
+    #[test]
+    fn match_cap_height_and_baseline_but_keep_descenders_and_punctuation() {
+        let text = b"EHIKamnrdkg,";
+        let mut glyphs = text.map(|ch| {
+            Some(Ink {
+                ch,
+                ..Ink::default()
+            })
+        });
+        let bounds = text.map(|ch| {
+            let (top, bottom) = match ch {
+                b'd' => (29., 107.),
+                b'k' => (26., 103.),
+                b'a' => (46., 104.),
+                b'm' | b'n' | b'r' => (47., 104.),
+                b'g' => (43., 122.),
+                b',' => (100., 122.),
+                _ => (27., 104.),
+            };
+            Bounds {
+                top: top / 8.,
+                bottom: bottom / 8.,
+            }
+        });
+        align(&mut glyphs, &bounds);
+        for (cell, b) in glyphs.iter().zip(bounds) {
+            let ink = cell.unwrap();
+            let mapped = |y: f32| (y * (1. + ink.stretch) - ink.rise) * 8.;
+            let top = mapped(b.top);
+            let bottom = mapped(b.bottom);
+            if ink.ch == b',' {
+                assert_eq!((top, bottom), (100., 122.));
+            } else if ink.ch == b'g' {
+                assert_eq!(top, 47.);
+                assert_eq!(bottom - top, 79.);
+            } else {
+                assert!((bottom - 104.).abs() < 0.001);
+                let target = if b"amnr".contains(&ink.ch) { 47. } else { 27. };
+                assert!((top - target).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn open_and_closed_edges_use_different_tracking() {
+        assert!(spacing(b'k', b'e', 1.) < spacing(b'n', b'd', 1.));
+        assert!(spacing(b'n', b'd', 1.) < spacing(b'd', b'r', 1.));
+        assert_eq!(spacing(b'k', b'e', 5.), spacing(b'd', b'r', 5.));
     }
 }

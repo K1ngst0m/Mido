@@ -4616,7 +4616,9 @@ impl Hardware {
         // The upper LCD is rotated. Moving only the viewport preserves
         // texture coordinates, the scissor and the guest's pen and wrapping.
         let shift = self.dialogue.shift(draw, &self.replaced, pass);
-        let y = y + raise as f32 + if flip { -shift } else { shift };
+        let y = y + raise as f32 + if flip { -shift.left } else { shift.left };
+        let x = x * (1. + shift.stretch) + shift.rise * (draw.width as f32 / 240.);
+        let viewport_width = viewport_width * (1. + shift.stretch);
         let cull = match draw.geometry {
             Geometry::Shaded(shading) if shading.cull == 1 && !flip => vk::CullModeFlags::FRONT,
             Geometry::Shaded(shading) if shading.cull != 0 && !flip => vk::CullModeFlags::BACK,
