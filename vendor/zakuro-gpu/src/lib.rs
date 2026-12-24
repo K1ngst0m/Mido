@@ -184,6 +184,8 @@ pub struct Gpu {
     /// Optional presentation transform, applied to transient attributes only.
     pub draw_uniforms: Option<DrawUniforms>,
     pub immediate_transform: Option<(f32, ImmediateTransform)>,
+    /// Series-wide sprite fit after the game has observed the guest quad.
+    pub sprite_transform: Option<(f32, ImmediateTransform)>,
     /// external registers, 0x1EF00000 up, indexed by word
     pub external: Box<[u32]>,
     /// PICA internal registers, written by command lists
@@ -250,6 +252,7 @@ impl Gpu {
             immediate: Immediate::default(),
             draw_uniforms: None,
             immediate_transform: None,
+            sprite_transform: None,
             pending_jump: None,
             framebuffers: [FramebufferConfig::default(); 2],
             command_lists: 0,
@@ -1395,7 +1398,7 @@ impl Gpu {
         self.draw_calls += 1;
         self.vertices_drawn += vertices.len() as u64;
         self.prepare_shaders();
-        if let Some((factor, transform)) = self.immediate_transform {
+        for (factor, transform) in [self.immediate_transform, self.sprite_transform].into_iter().flatten() {
             transform(factor, &self.internal, &self.vertex_shader, &mut vertices);
         }
         #[cfg(feature = "vulkan")]

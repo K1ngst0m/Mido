@@ -8,5 +8,6 @@ pub mod pacing;
 pub mod presenter;
 pub mod saves;
 pub mod scene;
+pub mod sprites;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

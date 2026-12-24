@@ -58,6 +58,26 @@ fn model_motion(uniform: usize, before: &Vec4, now: &Vec4, velocity: &Vec4, jump
     }
 }
 
+const IV_MESH: u64 = 0x6c45_a72a_7c80_1f51;
+
+// IV shares its skinned program across the field and battle, but the
+// two cameras differ by two orders of magnitude in world scale. Restrict
+// the field camera tolerances to the perspective pass with near plane 10.
+// c88.z includes the far plane correction (e.g. 1.0000488).
+fn iv_field_projection(m: &Uniforms) -> bool {
+    m[89] == [0., 0., -1., 0.]
+        && (m[88][2] - 1.).abs() < 0.01
+        && (m[88][3] - 10. * m[88][2]).abs() < 0.001
+}
+
+// The IV mesh program indexes a bank containing both skin matrices and
+// texture transforms. A quarter-width UV cell is an animation frame.
+// Its offset can drift slightly (1.01 -> 1.26), so a round-step test
+// alone would sample the border between two different flames.
+fn iv_atlas(m: &Uniforms) -> bool {
+    m[11][..3] == [0.25, 0., 0.] && m[12][0] == 0. && m[12][2] == 0.
+}
+
 // For a rotating camera, a static point far from the world origin can
 // move thousands of units in the translation column. Compare the eye and
 // the point in front of it at the field camera's working distance instead.
@@ -390,7 +410,20 @@ impl Interpolation {
             .or_insert_with(|| vertex.uniforms_feeding(outputs, coordinates));
         let drawn = self.before.get_mut(&key)?;
         let now = self.now.get_mut(&key)?;
-        let found = nearest(drawn, place, &now.uniforms[place], placing | shared)?;
+        // IV's c19 is texture state. Its unused components can change by
+        // f32::MAX, drowning out pose differences and vetoing every draw.
+        // Keep the endpoint value for the shader, omit it from pose matching.
+        let iv = vertex.fingerprint() == IV_MESH;
+        let field = iv && iv_field_projection(&now.uniforms[place]);
+        let atlas = iv && iv_atlas(&now.uniforms[place]);
+        let mut position = placing | shared;
+        if field {
+            position &= !(1 << 19);
+        }
+        if atlas {
+            position &= !((1 << 11) | (1 << 12));
+        }
+        let found = nearest(drawn, place, &now.uniforms[place], position)?;
         drawn.taken[found] = true;
         let (before, moved_before, restless) = (&drawn.uniforms[found], &drawn.moves[found], drawn.restless[found]);
         let (now, moved_now, still_restless) = (&now.uniforms[place], &mut now.moves[place], &mut now.restless[place]);
@@ -404,7 +437,8 @@ impl Interpolation {
         // even on a stationary camera. Keep the palette together, including
         // its first row group (not shared with the texture coordinates).
         // c10 is a discrete switch. The view and projection still vote on cuts.
-        let skinned = vertex.fingerprint() == 0x956a_fb65_0394_cdc3;
+        let skinned = vertex.fingerprint() == 0x956a_fb65_0394_cdc3
+            || (field && iv_field_projection(before));
         let mut turn = false;
         if skinned {
             let (follows, scenery) = camera_turn(before, now, self.previous_view);
@@ -413,7 +447,7 @@ impl Interpolation {
                 self.current_view = Some(view_step(before, now));
             }
         }
-        let placed = |uniform: usize| !(skinned && uniform == 10) && (placing | shared) & (1 << uniform) != 0;
+        let placed = |uniform: usize| !(skinned && uniform == 10) && position & (1 << uniform) != 0;
         let shared = |uniform: usize| shared & (1 << uniform) != 0;
         // what moves, the components that changed of the vertex placing uniforms, except steps of those the coords may read
         let moves = |uniform: usize, before: f32, now: f32| placed(uniform) && before != now && !(shared(uniform) && steps(before, now));
@@ -724,6 +758,33 @@ mod tests {
             assert_eq!(early[3][i].to_bits(), end[3][i].to_bits());
             assert_eq!(late[3][i].to_bits(), end[3][i].to_bits());
         }
+    }
+
+    #[test]
+    fn a_flame_cell_is_discrete_even_with_fractional_drift() {
+        let mut m = [[0.; 4]; FLOAT_UNIFORMS];
+        m[12] = [0., 0.25, 0., 0.];
+        for u in [1.01, 1.26, 1.5093765] {
+            m[11] = [0.25, -0., 0., u];
+            assert!(iv_atlas(&m));
+        }
+        m[11][0] = 1.;
+        assert!(!iv_atlas(&m));
+    }
+
+    #[test]
+    fn iv_field_scale_excludes_battle_and_orthographic_passes() {
+        let mut m = [[0.; 4]; FLOAT_UNIFORMS];
+        m[88] = [0., 0., 1.0000488, 10.000488];
+        m[89] = [0., 0., -1., 0.];
+        assert!(iv_field_projection(&m));
+        m[88][3] = 0.10000488;
+        assert!(!iv_field_projection(&m));
+        m[88][3] = f32::NAN;
+        assert!(!iv_field_projection(&m));
+        m[88][3] = 10.000488;
+        m[89] = [0., 0., 0., 1.];
+        assert!(!iv_field_projection(&m));
     }
 
     #[test]

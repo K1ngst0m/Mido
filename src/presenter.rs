@@ -1,12 +1,48 @@
 //! SDL owns the window and swapchain. The shared queue and any imported
 //! compositor texture are used only on the presentation thread.
 use sdl3::{
-    render::{Texture, WindowCanvas},
+    render::{FRect, Texture, WindowCanvas},
     sys::{properties::*, render::*},
     video::Window,
 };
 use std::sync::Arc;
 use zakuro_gpu::{PresentImage, SharedDevice};
+
+/// Fit the guest picture once. Use the same calculation in window points
+/// for pointer input and in drawable pixels for the presentation target.
+pub fn viewport((w, h): (u32, u32), aspect: f32) -> FRect {
+    let height = (h as f32).min(w as f32 / aspect);
+    let width = height * aspect;
+    FRect::new(
+        (w as f32 - width) * 0.5,
+        (h as f32 - height) * 0.5,
+        width,
+        height,
+    )
+}
+
+pub fn pixel_size(dst: FRect) -> (u32, u32) {
+    // A minimized window can momentarily report zero drawable pixels.
+    ((dst.w.round() as u32).max(1), (dst.h.round() as u32).max(1))
+}
+
+#[test]
+fn target_fits_the_drawable_even_for_fractional_letterboxing() {
+    for (out, aspect, expected) in [
+        ((1280, 800), 1.6, (1280, 800)),
+        ((2560, 1600), 1.6, (2560, 1600)),
+        ((2560, 1600), 16. / 9., (2560, 1440)),
+        ((1920, 1080), 5. / 3., (1800, 1080)),
+        ((1281, 900), 21. / 9., (1281, 549)),
+        ((901, 600), 16. / 9., (901, 507)),
+        ((0, 0), 1.6, (1, 1)),
+    ] {
+        let dst = viewport(out, aspect);
+        assert_eq!(pixel_size(dst), expected);
+        assert!((2. * dst.x + dst.w - out.0 as f32).abs() < 0.001);
+        assert!((2. * dst.y + dst.h - out.1 as f32).abs() < 0.001);
+    }
+}
 
 fn open(window: Window) -> crate::Result<(WindowCanvas, Arc<SharedDevice>)> {
     let device = Arc::new(SharedDevice::for_window(

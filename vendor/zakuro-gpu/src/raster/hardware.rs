@@ -19,6 +19,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use ash::vk;
+mod bloom;
 mod depth_scale;
 mod dialogue;
 mod display;
@@ -1880,6 +1881,8 @@ pub struct Hardware {
     pipelines: QuickMap<PipelineKey, vk::Pipeline>,
     /// the last pipeline a draw found made for its own key, the next draw mostly shares it, a pipeline stays in the map for good
     last_pipeline: Option<(PipelineKey, vk::Pipeline)>,
+    /// Matching glow for the interpolated presentation samples.
+    bloom: bloom::Bloom,
     /// made the first time a display transfer runs here
     transfer: Option<Compute>,
     /// made the first time a texture gets read out of a depth buffer, w/ where the samples go on the way
@@ -2191,6 +2194,7 @@ impl Hardware {
                 shading: Block::default(),
                 pipelines: QuickMap::default(),
                 last_pipeline: None,
+                bloom: bloom::Bloom::default(),
                 transfer: None,
                 depth: None,
                 depth_scale: None,
@@ -2942,6 +2946,7 @@ impl Hardware {
 
     /// draws in between pictures into twins of the surfaces from now on, for frame interpolation, or stops, the twins no longer different
     pub(crate) fn set_twins(&mut self, twins: bool) {
+        self.bloom.chain = None;
         if !twins {
             // what waits for them goes first, it may draw into them
             if self.recording {
@@ -4463,6 +4468,11 @@ impl Hardware {
             Geometry::Placed { .. } => draw.depth.is_none(),
         };
         let layer = if self.layered { draw.textures.iter().flatten().map(|b| b.layer).max().filter(|id| *id != 0).unwrap_or(1) } else { 0 };
+        // The first draw after a complete chain consumes it. Never carry
+        // a light buffer across an unrelated draw reusing the same address.
+        let bloom = self.bloom.chain.take().filter(|chain| {
+            twin && real && chain.matches(memory.translate(r[REG_TEXTURE0_ADDRESS] << 3), r[REG_TEXTURE0_FORMAT] & 15, r[REG_BLEND_FUNC])
+        });
         let mut views = [self.blank.view; 3];
         let mut twin_views = [self.blank.view; 3];
         let mut extra_views = twin_views;
@@ -4488,6 +4498,14 @@ impl Hardware {
                         None => {
                             let (view, picture) = self.texture(bound)?;
                             (views[unit], twin_views[unit], extra_views[unit]) = (view, view, view);
+                            if let Some(chain) = bloom.filter(|_| {
+                                unit == 0 && picture.is_none() && (bound.width, bound.height, bound.levels) == (64, 64, 1)
+                            }) {
+                                if let Some([early, late]) = self.bloom_views(chain, bound)? {
+                                    twin_views[unit] = early;
+                                    extra_views[unit] = late;
+                                }
+                            }
                             match picture {
                                 Some(smallest) => Filtering::picture(bound, smallest),
                                 None => Filtering::of(bound),
@@ -4927,6 +4945,7 @@ impl Hardware {
     /// which goes to the GPU right away w/o waiting for it
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
         let t = transfer;
+        self.bloom.chain = self.bloom.chain.and_then(|chain| chain.next(t));
         let input_kind = Kind::Color(t.input_format);
         let output_kind = Kind::Color(t.output_format);
         let output_size = (t.output_width, t.output_height);
@@ -5063,6 +5082,7 @@ impl Hardware {
     /// whole tiles of the buffer laid out as tiles again, a bit of the picture turned into a texture (Final Fantasy Explorers does 6 a frame)
     /// on the CPU each one waited on the GPU, wrote the buffer back and sent the texture up again, ouch
     pub(crate) fn texture_copy<M: GpuMemory>(&mut self, memory: &mut M, copy: &TileCopy) -> Result<bool, String> {
+        self.bloom.chain = None;
         let c = copy;
         // where in a buffer it reads, when it's whole tiles from the same place in each row of tiles into lines of tiles
         // as wide, x and the width in pixels, y and the rows in rows of memory from the buffer's start, then the output's width
@@ -5183,6 +5203,9 @@ impl Hardware {
             self.surfaces[target].twin_changed();
         }
         self.uploads = true;
+        if twinned && (copy_width, rows, out_width) == (480, 400, 512) && kind == Kind::Color(ColorFormat::Rgb565) {
+            self.bloom.chain = Some(bloom::Chain::start(target, self.surfaces[target].twin_generation, c.output));
+        }
         self.surfaces[target].drew((0, rows));
         self.surfaces[target].guard_writes(memory);
         self.overdrawn(target, (0, rows), None);
@@ -5193,7 +5216,13 @@ impl Hardware {
     /// records the transfer shader going over size pixels, from one image to another, like the constants say
     fn dispatch_transfer(&mut self, (source, target): (vk::ImageView, vk::ImageView), constants: [i32; 12], size: (u32, u32)) -> Result<(), String> {
         self.mark(Work::Transfer, false);
-        let (layout, pipeline) = self.transfer_pipeline()?;
+        let pipeline = self.transfer_pipeline()?;
+        self.dispatch_images(pipeline, (source, target), constants, size);
+        Ok(())
+    }
+
+    fn dispatch_images(&mut self, (layout, pipeline): (vk::PipelineLayout, vk::Pipeline),
+        (source, target): (vk::ImageView, vk::ImageView), constants: [i32; 12], size: (u32, u32)) {
         self.end_rendering();
         self.barrier();
         let infos = [source, target].map(|view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]);
@@ -5219,7 +5248,6 @@ impl Hardware {
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
         }
-        Ok(())
     }
 
     /// the surface a texture is rows of, and the row it starts at, when they line up like the PICA lays both out
@@ -6538,6 +6566,9 @@ impl Drop for Hardware {
                     self.destroy_image(image);
                 }
             }
+            for image in self.bloom.images.iter().flatten() {
+                self.destroy_image(image);
+            }
             self.destroy_image(&self.blank);
             let captures = self.surfaces.iter().flat_map(|s| [&s.capture, &s.screen]).filter_map(|c| c.as_ref().map(|c| &c.buffer));
             let rings = self.free.iter().chain(&self.in_flight).map(|frame| &frame.ring);
@@ -6552,7 +6583,7 @@ impl Drop for Hardware {
             for buffer in [&self.display.ui, &self.display.output, &self.display.reduced].into_iter().flatten() {
                 self.destroy_buffer(buffer);
             }
-            for compute in [&self.display.movie, &self.display.grid, &self.display.compose, &self.display.direct[0], &self.display.direct[1], &self.transfer, &self.depth, &self.depth_scale, &self.upright, &self.upright_image]
+            for compute in [&self.display.movie, &self.display.grid, &self.display.compose, &self.display.direct[0], &self.display.direct[1], &self.transfer, &self.bloom.pipeline, &self.depth, &self.depth_scale, &self.upright, &self.upright_image]
                 .into_iter()
                 .flatten()
             {
