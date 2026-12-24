@@ -43,6 +43,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+zakuro-aot.workspace = true
+recomp-abi.workspace = true
 zakuro-core.workspace = true
 zakuro-gpu.workspace = true
 sdl3 = "0.23"

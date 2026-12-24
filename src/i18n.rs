@@ -254,6 +254,16 @@ catalog! {
     BUY => "Buy", "購入", "购买";
     CHAOS => "CHAOS", "カオス", "混沌";
     CAMERA => "Camera", "カメラ", "视角";
+    CAMERA_FREE => "Free", "フリー", "自由";
+    CAMERA_CLASSIC => "Classic", "クラシック", "经典";
+    CAMERA_SENSITIVITY => "Mouse sensitivity", "マウス感度", "鼠标灵敏度";
+    CAMERA_INVERT => "Invert mouse Y", "マウス上下反転", "反转鼠标 Y 轴";
+    CAMERA_HELP => "Left click attacks. Right click centers. Hold Alt for the cursor.", "左クリックで攻撃、右クリックで正面、Alt長押しでカーソル表示", "左键攻击，右键回正，按住 Alt 显示光标。";
+    CAMERA_PAD => "Move the right stick to look around. Use Back to center.", "右スティックで視点移動、戻るボタンで正面に戻します。", "右摇杆转动视角，按返回键回正。";
+    CAMERA_IV_DRAG => "Drag with the right button to turn horizontally.", "右ドラッグで左右に回転します。", "按住鼠标右键拖动来左右转动视角。";
+    CAMERA_IVA_DRAG => "Drag with the left button to turn horizontally.", "左ドラッグで左右に回転します。", "按住鼠标左键拖动来左右转动视角。";
+    CAMERA_SPEED_HELP => "Adjust mouse turning speed in Free mode.", "フリーモードのマウス感度を調整します。", "调整自由视角下的鼠标灵敏度。";
+    CAMERA_INVERT_HELP => "Reverse vertical mouse movement in Free mode.", "フリーモードでマウスの上下を反転します。", "在自由视角下反转鼠标的上下方向。";
     CAMP => "Camp", "キャンプ", "营地";
     CANCEL => "Cancel", "キャンセル", "取消";
     CANNOT_READ_BACKUPS => "Cannot read backups", "バックアップを読み込めません", "无法读取备份";
