@@ -295,7 +295,17 @@ impl Voice {
         self.length = buffer.length;
         self.remaining = buffer.length - start;
         self.position = start;
-        self.fraction = 0.0;
+        // A stream boundary is not a new note. Rounding 14,336 samples
+        // up at each 32 kHz ADPCM block loses almost two samples/second.
+        // Only carry phase between contiguous queued blocks. A seek,
+        // independent voice or loop has its own initial phase.
+        let continuous = buffer.from_queue && !buffer.looping && start == 0
+            && buffer.format == Format::Adpcm && self.rate <= 1.0
+            && self.playing.is_some_and(|prev| !prev.looping && prev.format == buffer.format
+                && prev.id.wrapping_add(1) == buffer.id);
+        if !continuous {
+            self.fraction = 0.0;
+        }
         self.current_buffer_id = buffer.id;
         self.last_buffer_id = 0;
         self.buffer_update = buffer.from_queue && !buffer.has_played;
@@ -922,6 +932,25 @@ mod tests {
     }
 
     #[test]
+    fn streamed_adpcm_keeps_phase_across_blocks_but_not_across_seeks() {
+        let mut mem = silence();
+        let mut v = voice_with(&[]);
+        v.rate = (32000.0f32 / 32728.0) as f64;
+        for id in 1..=5 {
+            v.queue.push(Buffer { format: Format::Adpcm, ..buffer(id, 14336) });
+        }
+        v.play_frame(&mut mem);
+        for _ in 0..400 {
+            v.play_frame(&mut mem);
+        }
+        let used = (v.current_buffer_id as u32 - 1) * 14336 + v.length - v.remaining;
+        assert!((used as f64 + v.fraction - v.rate * 400.0 * FRAME_SAMPLES as f64).abs() < 1e-6);
+        v.queue.push(Buffer { format: Format::Adpcm, play_position: 42, ..buffer(6, 14336) });
+        assert!(v.dequeue(&mut mem));
+        assert_eq!((v.position, v.fraction), (42, 0.0));
+    }
+
+    #[test]
     fn buffers_play_lowest_id_first_and_report_starting() {
         let mut voice = voice_with(&[(7, 320), (6, 320)]);
         voice.play_frame(&mut silence());
@@ -1193,7 +1222,10 @@ mod tests {
             voice.length = buffer.length;
             voice.remaining = buffer.length - start;
             voice.position = start;
-            voice.fraction = 0.0;
+            if !(buffer.from_queue && !buffer.looping && start == 0 && buffer.format == Format::Adpcm && voice.rate <= 1.0
+                && voice.playing.is_some_and(|old| old.format == Format::Adpcm && !old.looping && old.id.wrapping_add(1) == buffer.id)) {
+                voice.fraction = 0.0;
+            }
             voice.current_buffer_id = buffer.id;
             voice.last_buffer_id = 0;
             voice.buffer_update = buffer.from_queue && !buffer.has_played;
