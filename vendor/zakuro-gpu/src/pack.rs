@@ -46,6 +46,7 @@ impl Rules {
 pub struct Pack {
     hashing: Hashing,
     materials: HashMap<u64, Arc<Material>>,
+    derived: HashMap<u64, Derived>,
     history: Option<History>,
     ui: Mutex<UiCache>,
 }
@@ -79,7 +80,16 @@ pub struct Material {
     decoded: AtomicBool,
 }
 
+// Small game-specific atlas repairs live only for this mount. They are
+// neither installed files nor first-use predictions, and cannot win over
+// a real replacement (including an overlay or the other hash format).
+struct Derived {
+    build: Box<dyn Fn(&[[u8; 4]], u32, u32) -> Option<Picture> + Send + Sync>,
+    ready: OnceLock<Option<Arc<Material>>>,
+}
+
 enum State {
+    Resident(Arc<Picture>),
     OnDisk,
     /// being read, and if it's still wanted once it has been
     Reading { wanted: bool },
@@ -169,8 +179,42 @@ impl Pack {
     /// Each material retains the orientation specified by its own pack.
     pub fn overlay(&mut self, other: Pack) {
         self.ui = Mutex::default();
+        self.derived.clear();
         self.materials.extend(other.materials);
         self.hashing = other.hashing;
+    }
+
+    /// Register a fallback after filtering and overlaying the pack. The
+    /// adapter supplies the layout, using the original decoded surface
+    /// for any pixels that should not be replaced. Never write to the pack.
+    pub fn derive_atlas(
+        &mut self, target: u64, source: u64, size: (u32, u32),
+        paint: fn(&mut [u8], &Picture),
+    ) {
+        if self.materials.contains_key(&target) {
+            return;
+        }
+        let Some(src) = self.materials.get(&source).cloned() else { return };
+        let build = move |base: &[[u8; 4]], w: u32, h: u32| {
+            if (w, h) != size || w == 0 || h == 0 || u64::from(w) * u64::from(h) != base.len() as u64 {
+                return None;
+            }
+            let picture = read_png(&src.path, src.flipped, MAX_SIZE).ok()?;
+            let (sw, sh) = (picture.width, picture.height);
+            if sw % w != 0 || sh % h != 0 || sw / w != sh / h || sw <= w {
+                return None;
+            }
+            let scale = sw / w;
+            let mut rgba = Vec::with_capacity((sw * sh * 4) as usize);
+            for y in 0..sh {
+                for x in 0..sw {
+                    rgba.extend_from_slice(&base[((y / scale) * w + x / scale) as usize]);
+                }
+            }
+            paint(&mut rgba, &picture);
+            Some(with_mips(rgba, sw, sh, MAX_SIZE))
+        };
+        self.derived.insert(target, Derived { build: Box::new(build), ready: OnceLock::new() });
     }
 
     /// The pack in dir, none when it holds no picture.
@@ -245,7 +289,7 @@ impl Pack {
             materials.len(),
             if duplicates > 0 { format!(", {duplicates} files left out for another of the same hash") } else { String::new() }
         );
-        Some(Pack { hashing: config.hashing, materials, history: None, ui: Mutex::default() })
+        Some(Pack { hashing: config.hashing, materials, derived: HashMap::new(), history: None, ui: Mutex::default() })
     }
 
     /// The UI consumes decoded RGBA, sometimes before the same sheet reaches
@@ -428,13 +472,28 @@ impl Pack {
             Hashing::Bytes => Hashing::Rows,
             Hashing::Rows => Hashing::Bytes,
         };
+        let mut fallback = None;
         [self.hashing, other].into_iter().find_map(|hashing| {
             let id = if hashing == Hashing::Rows && reuse_rows(data, format, width, height, texels, rows) {
                 cityhasher::hash(rows.as_slice())
             } else {
                 hash(hashing, data, format, width, height, rows)?
             };
+            if !texels.is_empty() && !self.derived.is_empty() && self.derived.contains_key(&id) {
+                fallback = Some(id);
+            }
             self.materials.get(&id)
+        }).or_else(|| {
+            let hash = fallback?;
+            let derived = self.derived.get(&hash)?;
+            derived.ready.get_or_init(|| {
+                let picture = (derived.build)(texels, width, height)?;
+                log::debug!("derived atlas {hash:016X} from installed artwork");
+                Some(Arc::new(Material {
+                    hash, path: PathBuf::new(), prewarm: true, flipped: false,
+                    state: Mutex::new(State::Resident(Arc::new(picture))), decoded: AtomicBool::new(true),
+                }))
+            }).as_ref()
         })
     }
 
@@ -650,6 +709,7 @@ impl Material {
             }
         }
         match &mut *state {
+            State::Resident(image) => image.clone().limited(kept),
             State::Read { image, .. } => Some(image.clone()),
             State::Ahead { image, .. } => {
                 if !self.decoded.swap(true, Ordering::Relaxed) {
@@ -715,7 +775,7 @@ impl Material {
         match &mut *state {
             State::Read { .. } | State::Ahead { .. } => *state = State::OnDisk,
             State::Reading { wanted } => *wanted = false,
-            State::OnDisk | State::Broken | State::Recent { .. } => {}
+            State::Resident(_) | State::OnDisk | State::Broken | State::Recent { .. } => {}
         }
     }
 
@@ -1168,7 +1228,7 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
         png::ColorType::Indexed => return Err("its palette was not expanded".to_owned()),
     };
     let (w, h) = (width as usize, height as usize);
-    let mut texels = if channels == 4 && info.line_size == w * 4 {
+    let texels = if channels == 4 && info.line_size == w * 4 {
         buffer.truncate(w * h * 4);
         if flipped {
             let (top, bottom) = buffer.split_at_mut(h / 2 * w * 4);
@@ -1191,6 +1251,10 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
         }
         texels
     };
+    Ok(with_mips(texels, width, height, kept))
+}
+
+fn with_mips(mut texels: Vec<u8>, width: u32, height: u32, kept: u32) -> Picture {
     let mut top = Level { offset: 0, width, height };
     while top.width > kept || top.height > kept {
         let smaller = halve(&mut texels, top);
@@ -1204,7 +1268,7 @@ fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
     while let Some(&above) = levels.last().filter(|level| level.width > 1 || level.height > 1) {
         levels.push(halve(&mut texels, above));
     }
-    Ok(Picture { width: top.width, height: top.height, texels, levels })
+    Picture { width: top.width, height: top.height, texels, levels }
 }
 
 fn mip_bytes(mut w: u32, mut h: u32) -> usize {
@@ -1889,6 +1953,31 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn a_derived_atlas_preserves_original_pixels_and_never_masks_real_artwork() {
+        let dir = std::env::temp_dir().join(format!("zakuro-derived-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_png(&dir.join("tex1_8x8_AA_0.png"), 16, 16, &[123; 1024]);
+        let data = [17; 256];
+        let id = texture_id(&data);
+        let get = |pack: &Pack| pack.find_decoded(&data, TextureFormat::Rgba8, 8, 8, &mut Vec::new(), &[[5; 4]; 64]);
+        let mut pack = Pack::open(&dir).unwrap();
+        pack.derive_atlas(id, 0xbb, (8, 8), |_, _| unreachable!());
+        assert!(get(&pack).is_none());
+        pack.derive_atlas(id, 0xaa, (8, 8), |dst, src| dst[..4].copy_from_slice(&src.texels[..4]));
+        assert!(pack.predict(&data, TextureFormat::Rgba8, 8, 8).is_none());
+        let m = get(&pack).unwrap();
+        assert_eq!(m.picture(16).unwrap().texels[..8], [123,123,123,123,5,5,5,5]);
+        m.release();
+        assert_eq!(m.picture(8).unwrap().width, 8);
+        assert_eq!(pack.counts().0, 1);
+        write_png(&dir.join(format!("tex1_8x8_{id:016X}_0.png")), 16, 16, &[9; 1024]);
+        let mut pack = Pack::open_with(&dir, &Rules { exclude: vec![], prewarm: true }).unwrap();
+        pack.derive_atlas(id, 0xaa, (8, 8), |_, _| unreachable!());
+        assert_eq!(get(&pack).unwrap().picture(16).unwrap().texels[0], 9);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// a pack whose pack.json asks for one hash finds pictures named for
     /// the other
     #[test]
@@ -1902,7 +1991,7 @@ mod tests {
             |hash| Arc::new(Material { decoded: AtomicBool::new(false), prewarm: false, hash, path: PathBuf::new(), flipped: false, state: Mutex::new(State::OnDisk) });
         for hashing in [Hashing::Bytes, Hashing::Rows] {
             for named in [bytes, laid_out] {
-                let pack = Pack { hashing, history: None, ui: Mutex::default(), materials: HashMap::from([(named, material(named))]) };
+                let pack = Pack { hashing, derived: HashMap::new(), history: None, ui: Mutex::default(), materials: HashMap::from([(named, material(named))]) };
                 assert_eq!(pack.find(&data, format, 8, 8, &mut rows).map(|found| found.hash), Some(named));
             }
         }
