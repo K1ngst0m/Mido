@@ -79,16 +79,26 @@ pub struct Rules {
     pub cost: Option<Rule>,
 }
 thread_local! {static RULES:RefCell<Rules>=RefCell::new(Rules::default());}
+thread_local! {
+    static ADDRESS: std::cell::Cell<fn(u32) -> u32> = const { std::cell::Cell::new(std::convert::identity) };
+}
+
+// Keep the identities of the script events stable across translated
+// executables. Only the guest entry and return addresses move.
 pub fn install(rules: Rules, hooks: &mut Vec<(u32, OverrideFn)>) {
+    install_at(rules, hooks, std::convert::identity);
+}
+pub fn install_at(rules: Rules, hooks: &mut Vec<(u32, OverrideFn)>, address: fn(u32) -> u32) {
+    ADDRESS.set(address);
     if rules.payout.is_some() {
-        hooks.push((REWARD_PC, hook));
+        hooks.push((address(REWARD_PC), hook));
     }
     if rules.experience.is_some() {
-        hooks.push((XP_PC, experience));
+        hooks.push((address(XP_PC), experience));
     }
     if rules.cost.is_some() {
-        hooks.push((COST_PC, demon_cost));
-        hooks.push((HERO_COST_PC, hero_cost));
+        hooks.push((address(COST_PC), demon_cost));
+        hooks.push((address(HERO_COST_PC), hero_cost));
     }
     RULES.with(|r| *r.borrow_mut() = rules);
 }
@@ -131,7 +141,8 @@ fn event(original: i32, payout: bool) -> i32 {
 unsafe fn intercept(ec: *mut AotExecContext, body: *const u8, pc: u32) {
     use zakuro_aot::runtime::{mem_read32, mem_write32};
     let cpu = &mut (*ec).ctx;
-    cpu.r[15] = pc;
+    let address = ADDRESS.get();
+    cpu.r[15] = address(pc);
     cpu.thumb = 0;
     if cpu.depth >= 2048 {
         cpu.exit = recomp_abi::EXIT_UNWIND;
@@ -146,7 +157,7 @@ unsafe fn intercept(ec: *mut AotExecContext, body: *const u8, pc: u32) {
             xp = Some((total, mem_read32(cpu, total)));
         }
     }
-    if pc == REWARD_PC && cpu.r[14] == BATTLE_RETURN {
+    if pc == REWARD_PC && cpu.r[14] == address(BATTLE_RETURN) {
         let original = cpu.r[0];
         cpu.r[0] = event(original as i32, true) as u32;
         if let Some(offset) = RESULT_TOTAL {

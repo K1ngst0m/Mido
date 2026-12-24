@@ -600,7 +600,24 @@ impl Selection {
             });
             let Some(index) = indices.next() else {
                 drop(indices);
+                let translation = install::translation_layout(&zip);
                 drop(zip);
+                if translation {
+                    if meta.len() > 512 << 20 {
+                        return Err("Expected a mod ZIP up to 512 MiB".into());
+                    }
+                    let digest = mido::mods::browser::read_archive(
+                        &mut file,
+                        meta.len(),
+                        std::io::sink(),
+                        progress,
+                    )?;
+                    if let Some(t) = install::translation(&digest) {
+                        let manifest = toml::from_str(&t.manifest())?;
+                        return Ok(Inspected::Package(manifest, Source::Zip(path, digest)));
+                    }
+                    return Err(install::UNKNOWN_BUILD.into());
+                }
                 return other(file);
             };
             if indices.next().is_some() {

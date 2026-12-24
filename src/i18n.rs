@@ -190,6 +190,7 @@ catalog! {
     LANGUAGE_FR => "French", "フランス語", "法语";
     LANGUAGE_ES => "Spanish", "スペイン語", "西班牙语";
     LANGUAGE_IT => "Italian", "イタリア語", "意大利语";
+    LANGUAGE_RU => "Russian", "ロシア語", "俄语";
     PACKAGE_REQUIRED => "Install a matching text package or select English.", "対応する言語パックを導入するか英語を選択してください。", "请安装对应语言包或选择英语。";
     DONOR_FORMAT => "Unrecognized Japanese donor format. Choose a CIA, 3DS or CCI file.", "ファイル形式を認識できません。日本版の CIA・3DS・CCI ファイルを選んでください。", "无法识别日版文件格式。请选择 CIA、3DS 或 CCI 文件。";
     DONOR_ENCRYPTED => "Choose a decrypted Japanese base game.", "復号済みの日本版本編を選んでください。", "请选择已解密的日版游戏本篇。";
@@ -765,6 +766,7 @@ pub fn language(code: &str) -> String {
         "fr" => LANGUAGE_FR,
         "de" => LANGUAGE_DE,
         "it" => LANGUAGE_IT,
+        "ru" => LANGUAGE_RU,
         "es" => LANGUAGE_ES,
         _ => code,
     }

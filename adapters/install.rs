@@ -61,10 +61,53 @@ pub(super) fn identifier(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn unpack(file: fs::File, dest: &Path) -> Result<PathBuf> {
+// A title can recognize a specific translated build distributed as a
+// LayeredFS ZIP. Never infer executable compatibility from a file name.
+pub(crate) struct Translation {
+    pub id: &'static str,
+    pub version: &'static str,
+    pub locale: &'static str,
+    pub archive: &'static str,
+    pub code: &'static str,
+    pub resources: &'static str,
+}
+impl Translation {
+    pub(super) fn manifest(&self) -> String {
+        format!(
+            "api = 1\nid = {:?}\nversion = {:?}\ncode_sha256 = {CODE_SHA:?}\ncode_patch = \"code.bin\"\n[language]\nlocale = {:?}\ndirectory = \"romfs\"\n",
+            self.id, self.version, self.locale
+        )
+    }
+}
+pub(super) fn translation(digest: &str) -> Option<&'static Translation> {
+    TRANSLATIONS.iter().find(|x| x.archive == digest)
+}
+// Route the game's LayeredFS layout to the package importer, even if
+// this revision is unknown. A path is never sufficient for activation.
+pub(crate) fn translation_layout<R: Read + io::Seek>(archive: &zip::ZipArchive<R>) -> bool {
+    if TRANSLATIONS.is_empty() {
+        return false;
+    }
+    let path = format!("{TITLE:016X}/code.bin");
+    archive.file_names().flatten().any(|name| name == path)
+}
+
+pub(super) const UNKNOWN_BUILD: &str =
+    "Unsupported translation build. Use the original ZIP for a supported version.";
+
+fn unpack(file: fs::File, dest: &Path, digest: &str) -> Result<PathBuf> {
     let mut archive = zip::ZipArchive::new(file)?;
     if archive.len() > 8192 {
         return Err("Too many entries in mod ZIP".into());
+    }
+    if translation(digest).is_none()
+        && translation_layout(&archive)
+        && !archive
+            .file_names()
+            .flatten()
+            .any(|n| n.rsplit('/').next() == Some("mod.toml"))
+    {
+        return Err(UNKNOWN_BUILD.into());
     }
     let mut remaining = 512u64 << 20;
     let mut manifest = None;
@@ -102,6 +145,24 @@ fn unpack(file: fs::File, dest: &Path) -> Result<PathBuf> {
             return Err("Mod ZIP entry size mismatch".into());
         }
         remaining -= n;
+    }
+    if let Some(t) = translation(digest) {
+        let dir = dest.join(format!("{TITLE:016X}"));
+        let code = fs::read(dir.join("code.bin"))?;
+        if format!("{:x}", Sha256::digest(&code)) != t.code {
+            return Err("Unexpected translation executable".into());
+        }
+        // Some distributions supply both emulator paths. Keep only
+        // the verified root file in the managed installation.
+        let duplicate = dir.join("exefs/code.bin");
+        if duplicate.try_exists()? {
+            if fs::read(&duplicate)? != code {
+                return Err("Conflicting translation executables".into());
+            }
+            fs::remove_file(duplicate)?;
+        }
+        fs::write(dir.join("mod.toml"), t.manifest())?;
+        return Ok(dir);
     }
     manifest.ok_or_else(|| "Expected a package containing mod.toml".into())
 }
@@ -222,7 +283,7 @@ impl<'a> Update<'a> {
         let target = packages.join(&directory);
         file.rewind()?;
         let tmp = mido::mods::transaction::Staging::new(&packages)?;
-        let content = unpack(file, tmp.path())?;
+        let content = unpack(file, tmp.path(), &directory)?;
         let manifest: Manifest = toml::from_str(&fs::read_to_string(content.join("mod.toml"))?)?;
         check_manifest(&manifest)?;
         if self.manual.contains(&manifest.id) {

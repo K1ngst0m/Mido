@@ -198,6 +198,7 @@ impl Active {
         let mut members = BTreeMap::new();
         let mut patches = code::Patches::default();
         let mut original_code = None;
+        let mut replacement = None;
         let mut translated = BTreeSet::new();
         digest.update(CODE_SHA);
         digest.update(recomp_abi::ABI.to_le_bytes());
@@ -243,6 +244,14 @@ impl Active {
             {
                 return Err(format!("Incompatible manifest for {id}").into());
             }
+            let translation = installed
+                .packages
+                .iter()
+                .find(|p| p.id == *id)
+                .and_then(|p| install::translation(&p.directory));
+            if translation.is_some_and(|t| manifest != t.manifest().as_bytes()) {
+                return Err(format!("Reinstall {id}: translation metadata changed").into());
+            }
             result.selection.version(id, &m.version);
             if m.language
                 .as_ref()
@@ -281,6 +290,7 @@ impl Active {
             digest.update(Sha256::digest(&manifest));
             if let Some(spec) = &m.language {
                 matched_locale = true;
+                let mut tree = Sha256::new();
                 for (target, source) in language::collect(&dir, spec)? {
                     let name = target.to_ascii_lowercase();
                     if translated.contains(&name) {
@@ -294,9 +304,23 @@ impl Active {
                     {
                         return Err("Language package exceeds the launch budget".into());
                     }
-                    language::validate(&target, original(&title, &target)?, &bytes)?;
+                    if translation.is_some() {
+                        // The translated executable has its own tables and
+                        // movies. Check the entire approved tree, including
+                        // names, before writing any part of the overlay.
+                        tree.update(target.as_bytes());
+                        tree.update([0]);
+                        tree.update(Sha256::digest(&bytes));
+                    } else {
+                        language::validate(&target, original(&title, &target)?, &bytes)?;
+                    }
                     result.modified |= name.ends_with(".tbb") || name.ends_with(".tbl");
                     content.insert(target, bytes);
+                }
+                if let Some(t) = translation {
+                    if format!("{:x}", tree.finalize()) != t.resources {
+                        return Err(format!("Reinstall {id}: translation resources changed").into());
+                    }
                 }
             }
             if let Some(spec) = &m.font {
@@ -375,8 +399,19 @@ impl Active {
                 if original_code.is_none() {
                     original_code = Some(title.code()?)
                 }
-                patches.add_file(id, &bytes, original_code.as_ref().unwrap())?;
                 digest.update(Sha256::digest(&bytes));
+                let base = original_code.as_ref().unwrap();
+                if let Some(t) = translation {
+                    if replacement.is_some()
+                        || bytes.len() != base.len()
+                        || format!("{:x}", Sha256::digest(&bytes)) != t.code
+                    {
+                        return Err(format!("Incompatible replacement executable for {id}").into());
+                    }
+                    replacement = Some(bytes);
+                } else {
+                    patches.add_file(id, &bytes, base)?;
+                }
             }
             for (name, path, slot) in [
                 ("battle_reward", &m.battle_reward, &mut result.logic.payout),
@@ -400,7 +435,18 @@ impl Active {
         if !matched_locale && translated.is_empty() && !(font_installed && font_only_locale()) {
             return Err("Install a matching text package or select English.".into());
         }
-        if let Some(patch) = patches.finish() {
+        let patch = patches.finish();
+        if let Some(bytes) = replacement {
+            if patch.is_some() {
+                return Err("Code patches target the base executable. Disable them before using this translation.".into());
+            }
+            let dir = files.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join("code.bin"), &bytes)?;
+            digest.update(&bytes);
+            println!("patched_code_sha256={:x}", Sha256::digest(&bytes));
+        }
+        if let Some(patch) = patch {
             let base = original_code.as_ref().unwrap();
             let changed = zakuro_fs::patch::ips(&patch, base)?;
             if changed.len() != base.len() || changed == *base {
