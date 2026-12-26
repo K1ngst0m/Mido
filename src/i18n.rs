@@ -98,6 +98,10 @@ catalog! {
     IV_SYSTEM_SETTINGS => "System Settings", "システム設定", "系统设置";
     IV_GAME_PAUSED => "Game paused", "ポーズ中", "已暂停";
     IV_BACK_TO_SETTINGS => "Back to settings", "設定に戻る", "返回设置";
+    IV_FONT_RENDERING => "Font Rendering", "フォント表示", "字体渲染";
+    IV_FONT_ORIGINAL => "Original", "オリジナル", "原版";
+    IV_FONT_SMOOTH => "Smooth", "なめらか", "平滑";
+    IV_FONT_HELP => "Smooth softens edges and adjusts spacing in English menu text.", "英字の輪郭をなめらかにして、文字間隔を調整します。", "平滑模式会柔化英文菜单的文字边缘，并调整字距。";
     IV_ALIGNMENT => "Show alignment", "属性を表示", "显示阵营";
     IV_ALIGNMENT_HELP => "Show your current alignment in Camp.", "キャンプで現在の属性を表示します。", "在营地显示当前阵营。";
     IV_VOICE_LANGUAGE => "Voice language", "音声言語", "语音语言";
