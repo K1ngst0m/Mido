@@ -98,6 +98,8 @@ catalog! {
     IV_SYSTEM_SETTINGS => "System Settings", "システム設定", "系统设置";
     IV_GAME_PAUSED => "Game paused", "ポーズ中", "已暂停";
     IV_BACK_TO_SETTINGS => "Back to settings", "設定に戻る", "返回设置";
+    IV_ALIGNMENT => "Show alignment", "属性を表示", "显示阵营";
+    IV_ALIGNMENT_HELP => "Show Flynn’s current alignment in Camp.", "キャンプでフリンの現在の属性を表示します。", "在营地显示弗林当前的阵营。";
     IV_VOICE_LANGUAGE => "Voice language", "音声言語", "语音语言";
     IV_HD_TEXTURES => "HD textures", "HD テクスチャ", "高清贴图";
     IV_BUTTON_ICONS => "Button icons", "ボタン表示", "按键图标";
