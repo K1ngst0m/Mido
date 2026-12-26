@@ -1177,8 +1177,16 @@ struct Texture {
     used: u64,
 }
 
+/// A guest hash identifies the texture, not the picture chosen for it by
+/// the mounted pack. Both caches keep this allocation alive (a weak
+/// reference is enough after upload), so its address cannot be recycled.
+fn material_key(material: &Arc<Material>) -> usize {
+    Arc::as_ptr(material) as usize
+}
+
 /// a texture pack's picture, drawn w/ for every texture it replaces
 struct Replaced {
+    _source: std::sync::Weak<Material>,
     glyphs: Option<Box<dialogue::Metrics>>,
     image: Image,
     bytes: u64,
@@ -1914,8 +1922,8 @@ pub struct Hardware {
     textures: QuickMap<usize, Texture>,
     /// textures copied from surfaces, by what they are
     copies: QuickMap<DrawnTexture, Copied>,
-    /// texture pack pictures, by the hash of the textures they replace
-    replaced: HashMap<u64, Replaced>,
+    /// texture pack pictures, by the material selected for a draw
+    replaced: HashMap<usize, Replaced>,
     /// the bytes those take, and how many they may, half the GPU's memory
     replaced_bytes: u64,
     replaced_budget: u64,
@@ -1928,8 +1936,8 @@ pub struct Hardware {
     staged: Vec<(u64, Buffer)>,
     preparing: Vec<staging::Pending>,
     uploader: Option<staging::Worker>,
-    /// pictures asked for and not uploaded yet, by hash, w/ the batch they were last asked for in
-    waiting: HashMap<u64, (Arc<Material>, u64)>,
+    /// pictures asked for and not uploaded yet, by material, w/ the batch they were last asked for in
+    waiting: HashMap<usize, (Arc<Material>, u64)>,
     /// the batch pictures are read and uploaded again from, after the GPU
     /// had no memory for one
     replacing_from: u64,
@@ -3318,8 +3326,8 @@ impl Hardware {
     /// uploaded once it's been read, none till then, or while the pictures take most of the room they may,
     /// the texture drawing as is meanwhile
     fn replacement(&mut self, material: &Arc<Material>, size: (u32, u32)) -> Option<(vk::ImageView, u32)> {
-        let (hash, batch) = (material.hash(), self.batch);
-        if let Some(replaced) = self.replaced.get_mut(&hash) {
+        let (key, batch) = (material_key(material), self.batch);
+        if let Some(replaced) = self.replaced.get_mut(&key) {
             replaced.used = batch;
             return Some((replaced.image.view, replaced.smallest(size)));
         }
@@ -3327,7 +3335,7 @@ impl Hardware {
             return None;
         }
         // read meanwhile, uploaded in a batch w/ room for it
-        self.waiting.entry(hash).or_insert_with(|| (material.clone(), batch)).1 = batch;
+        self.waiting.entry(key).or_insert_with(|| (material.clone(), batch)).1 = batch;
         // as fine as the GPU draws the biggest textures, 1024 texels across
         let kept = (1024 * self.scale).next_power_of_two().max(4096).min(self.max_image_size);
         let picture = material.picture(kept)?;
@@ -3336,7 +3344,7 @@ impl Hardware {
         if width > self.max_image_size || height > self.max_image_size || bytes > self.replaced_budget {
             log::warn!("a texture pack picture, {width}x{height}, is more than the GPU takes");
             material.refuse();
-            self.waiting.remove(&hash);
+            self.waiting.remove(&key);
             return None;
         }
         let (spent, uploaded) = self.replacing;
@@ -3352,12 +3360,15 @@ impl Hardware {
             Ok(image) => {
                 // the GPU's copy is the one kept, read again if it goes
                 material.release();
-                self.waiting.remove(&hash);
+                self.waiting.remove(&key);
                 self.replaced_bytes += bytes;
-                let glyphs = self.dialogue.measure(hash, &picture);
-                let replaced = Replaced { image, bytes, used: batch, width, height, glyphs, levels: picture.levels.len() as u32 };
+                let glyphs = self.dialogue.measure(material.hash(), &picture);
+                let replaced = Replaced {
+                    _source: Arc::downgrade(material),
+                    image, bytes, used: batch, width, height, glyphs, levels: picture.levels.len() as u32,
+                };
                 let found = (replaced.image.view, replaced.smallest(size));
-                self.replaced.insert(hash, replaced);
+                self.replaced.insert(key, replaced);
                 Some(found)
             }
             Err(error) => {
@@ -6176,18 +6187,18 @@ impl Hardware {
         if !self.crowded() {
             return;
         }
-        let mut idle: Vec<(u64, u64)> = self
+        let mut idle: Vec<(u64, usize)> = self
             .replaced
             .iter()
             .filter(|(_, replaced)| batch - replaced.used > REPLACED_IDLE)
-            .map(|(&hash, replaced)| (replaced.used, hash))
+            .map(|(&key, replaced)| (replaced.used, key))
             .collect();
         idle.sort_unstable();
-        for (_, hash) in idle {
+        for (_, key) in idle {
             if self.replaced_bytes <= self.replaced_budget / 4 * 3 && self.replaced.len() <= self.replaced_most / 4 * 3 {
                 break;
             }
-            if let Some(replaced) = self.replaced.remove(&hash) {
+            if let Some(replaced) = self.replaced.remove(&key) {
                 self.destroy_image(&replaced.image);
                 self.replaced_bytes -= replaced.bytes;
             }
@@ -6942,6 +6953,62 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_sources_are_independent_before_and_after_upload() {
+        use crate::pack::{texture_id, Pack};
+        use crate::texture::TextureFormat;
+
+        let Ok(mut gpu) = Hardware::new() else { return };
+        let dir = std::env::temp_dir().join(format!("zakuro-remount-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = [42; 256];
+        let hash = texture_id(&data);
+        let mount = |name: &str, byte: u8| {
+            let root = dir.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join(format!("tex1_8x8_{hash:016X}_0.png"));
+            let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), 8, 8);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.write_header().unwrap().write_image_data(&[byte; 256]).unwrap();
+            Pack::open(&root).unwrap()
+        };
+        let get = |pack: &Pack| pack.find(&data, TextureFormat::Rgba8, 8, 8, &mut Vec::new()).unwrap();
+        let (first, second) = (mount("first", 13), mount("second", 31));
+        let (a, b) = (get(&first), get(&second));
+        assert_eq!((a.hash(), b.hash()), (hash, hash));
+        for m in [&a, &b] {
+            assert!(gpu.replacement(m, (8, 8)).is_none());
+        }
+        assert_eq!(gpu.waiting.len(), 2);
+        for m in [&a, &b] {
+            let start = std::time::Instant::now();
+            while m.picture(4096).is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                thread::yield_now();
+            }
+        }
+        let view = gpu.replacement(&a, (8, 8)).unwrap();
+        assert_eq!(gpu.waiting.len(), 1);
+        // Give the second upload a full batch budget even on a slow driver.
+        gpu.submit().unwrap();
+        gpu.begin().unwrap();
+        assert_ne!(gpu.replacement(&b, (8, 8)).unwrap(), view);
+        assert!(gpu.waiting.is_empty());
+        assert_eq!(gpu.replacement(&get(&first), (8, 8)).unwrap(), view);
+        assert_eq!(gpu.replaced.len(), 2);
+        assert_eq!((first.counts(), second.counts()), ((1, 1), (1, 1)));
+        gpu.submit().unwrap();
+        gpu.replaced_most = 1;
+        gpu.let_go_of_pictures();
+        assert_eq!(gpu.replaced.len(), 2);
+        gpu.wait().unwrap();
+        gpu.batch += REPLACED_IDLE;
+        gpu.let_go_of_pictures();
+        assert!(gpu.replaced.is_empty());
+        assert_eq!(gpu.replaced_bytes, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn mesh_shading_keeps_cpu_lookahead_for_startup_and_compilation() {
