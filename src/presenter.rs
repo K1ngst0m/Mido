@@ -303,23 +303,25 @@ pub fn target<'a, 't>(
 
 /// The retry window closes permanently on interaction or after startup.
 /// A session owns its desktop and GPU so both drop before the next attempt.
-/// The caller owns the save lock and startup backup across both attempts.
+/// The caller owns the save lock and startup backup across all attempts.
 #[derive(Default)]
 pub struct Startup {
-    shared_boot: bool,
+    shared: bool,
+    unattended: bool,
     frame: u64,
 }
 
 impl Startup {
     pub fn opened(&mut self, shared: bool) {
-        self.shared_boot = shared;
+        self.shared = shared;
+        self.unattended = true;
     }
     pub fn frame(&mut self, frame: u64) {
         self.frame = frame;
-        self.shared_boot &= frame <= 600;
+        self.unattended &= frame <= 600;
     }
     pub fn interactive(&mut self) {
-        self.shared_boot = false;
+        self.unattended = false;
     }
 }
 
@@ -366,33 +368,77 @@ fn run_inner<T>(
     software: bool,
     mut session: impl FnMut(Renderer, &mut Startup) -> crate::Result<T>,
 ) -> crate::Result<T> {
-    let mut start = Startup::default();
-    let err = match session(Renderer::Shared, &mut start) {
-        Err(err) if start.shared_boot => err,
-        result => return result,
-    };
-    // A stalled fence can time out well after the first upload. Never reuse
-    // its device. The first session has dropped before we open another window.
-    let message = err.to_string();
-    let mode = if start.frame <= 120 && allocation_failed(&message) {
-        Renderer::Upload
-    } else if software
-        && (message.contains("VK_ERROR_DEVICE_LOST")
-            || message.contains("The logical device has been lost."))
-    {
-        Renderer::Software
-    } else {
-        return Err(err);
-    };
-    log::warn!(
-        "Shared Vulkan startup failed on frame {} ({err}). Retrying with {mode:?}.",
-        start.frame
-    );
-    session(mode, &mut Startup::default())
+    let mut mode = Renderer::Shared;
+    loop {
+        let mut start = Startup::default();
+        let err = match session(mode, &mut start) {
+            Err(err) if start.unattended => err,
+            result => return result,
+        };
+        // Dropping the session also drops the lost device. An independent
+        // guest device can still render at speed if only sharing with SDL
+        // failed. Fall back to CPU rendering if that device fails too.
+        let message = err.to_string();
+        let lost = software
+            && (message.contains("VK_ERROR_DEVICE_LOST")
+                || message.contains("The logical device has been lost."));
+        let next = match mode {
+            Renderer::Shared
+                if start.shared
+                    && (lost || (start.frame <= 120 && allocation_failed(&message))) =>
+            {
+                Renderer::Upload
+            }
+            Renderer::Upload if lost => Renderer::Software,
+            _ => return Err(err),
+        };
+        log::warn!(
+            "{mode:?} startup failed on frame {} ({err}). Retrying with {next:?}.",
+            start.frame
+        );
+        mode = next;
+    }
 }
 
 #[test]
-fn lost_device_is_discarded_once_only_during_unattended_startup() {
+fn a_fresh_gpu_can_recover_without_software_or_restarting_gameplay() {
+    use Renderer::*;
+    for (interactive, frame, healthy, expected) in [
+        (false, 72, true, vec![Shared, Upload]),
+        (false, 72, false, vec![Shared, Upload, Software]),
+        (true, 72, false, vec![Shared, Upload]),
+        (false, 601, false, vec![Shared, Upload]),
+    ] {
+        let mut attempts = vec![];
+        let result = run_with_software(|mode, start| {
+            attempts.push(mode);
+            start.opened(mode == Shared);
+            if mode == Upload && interactive {
+                start.interactive();
+            }
+            start.frame(if mode == Shared { 72 } else { frame });
+            if mode == Software || (mode == Upload && healthy) {
+                Ok(mode)
+            } else {
+                Err("VK_ERROR_DEVICE_LOST".into())
+            }
+        });
+        assert_eq!(attempts, expected);
+        assert_eq!(
+            result.ok(),
+            if healthy {
+                Some(Upload)
+            } else if interactive || frame > 600 {
+                None
+            } else {
+                Some(Software)
+            }
+        );
+    }
+}
+
+#[test]
+fn only_retry_recognized_failures_during_unattended_shared_startup() {
     use Renderer::*;
     for (frame, shared, interactive, message, expected) in [
         (
@@ -400,14 +446,14 @@ fn lost_device_is_discarded_once_only_during_unattended_startup() {
             true,
             false,
             "SDL error: vkQueueSubmit(): VK_ERROR_DEVICE_LOST",
-            vec![Shared, Software],
+            vec![Shared, Upload, Software],
         ),
         (
             600,
             true,
             false,
             "could not ask the GPU, The logical device has been lost. See ...",
-            vec![Shared, Software],
+            vec![Shared, Upload, Software],
         ),
         (601, true, false, "VK_ERROR_DEVICE_LOST", vec![Shared]),
         (2, true, true, "VK_ERROR_DEVICE_LOST", vec![Shared]),
