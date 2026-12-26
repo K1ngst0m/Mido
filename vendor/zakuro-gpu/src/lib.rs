@@ -180,7 +180,12 @@ pub struct DisplayParams<'a> {
 /// Draw-scoped vertex uniform replacements, applied to both presentation passes.
 pub type DrawUniforms = fn(&[u32], &shader::ShaderUnit) -> Option<[(usize, shader::Vec4); 2]>;
 pub type ImmediateTransform = fn(f32, &[u32], &shader::ShaderUnit, &mut [[shader::Vec4; 16]]);
+/// Position and colour for four immediate vertices in the half-rate
+/// presenter's intermediate pass. UVs and the real draw stay untouched.
+pub type QuadMidpoint = fn(&[u32], &shader::ShaderUnit, &[[shader::Vec4; 16]; 4]) -> Option<[[shader::Vec4; 2]; 4]>;
 pub struct Gpu {
+    /// Optional game matcher for quads whose motion is in the attributes.
+    pub quad_midpoint: Option<QuadMidpoint>,
     /// Optional presentation transform, applied to transient attributes only.
     pub draw_uniforms: Option<DrawUniforms>,
     pub immediate_transform: Option<(f32, ImmediateTransform)>,
@@ -252,6 +257,7 @@ impl Gpu {
             immediate: Immediate::default(),
             draw_uniforms: None,
             immediate_transform: None,
+            quad_midpoint: None,
             sprite_transform: None,
             pending_jump: None,
             framebuffers: [FramebufferConfig::default(); 2],
@@ -1408,7 +1414,13 @@ impl Gpu {
         });
         #[cfg(not(feature = "vulkan"))]
         let fades: Option<[[f32; 3]; 2]> = None;
-        if fades.is_some() {
+        let midpoint = self.quad_midpoint.and_then(|sample| {
+            if !self.resources.twins() || self.phase_sampling() {
+                return None;
+            }
+            sample(&self.internal, &self.vertex_shader, vertices.as_slice().try_into().ok()?)
+        });
+        if fades.is_some() || midpoint.is_some() {
             self.resources.set_pass(raster::Pass::Twinned);
         }
         raster::draw_immediate(
@@ -1419,7 +1431,21 @@ impl Gpu {
             &mut self.resources,
             &vertices,
         );
-        if let Some(samples) = fades {
+        if let Some(points) = midpoint {
+            if let Some(i) = &mut self.interpolation {
+                i.sampled_quad(self.internal[registers::REG_COLOR_BUFFER_ADDRESS]);
+            }
+            for (v, point) in vertices.iter_mut().zip(points) {
+                [v[0], v[1]] = point;
+            }
+            self.resources.set_pass(raster::Pass::Twin);
+            #[cfg(feature = "vulkan")]
+            if let Some(hardware) = &mut self.resources.hardware {
+                hardware.sample_pass(false, false);
+            }
+            raster::draw_immediate(&self.internal, &self.vertex_shader, &self.geometry_shader, memory, &mut self.resources, &vertices);
+            self.resources.set_pass(raster::Pass::Real);
+        } else if let Some(samples) = fades {
             self.resources.set_pass(raster::Pass::Twin);
             for (_index, [x, y, alpha]) in samples.into_iter().enumerate() {
                 let [left, top, ..] = vertices[0][0];
