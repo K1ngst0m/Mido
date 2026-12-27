@@ -1,4 +1,4 @@
-//! SMT IV series engine shared by the IV and Apocalypse frontends.
+//! Shared runtime and port adapters for Dagda, Masakado and Demonica.
 pub mod art;
 pub mod camera;
 pub mod i18n;
