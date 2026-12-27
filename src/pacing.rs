@@ -370,6 +370,11 @@ pub fn steam_deck() -> bool {
             .is_ok_and(|s| s.trim() == "Valve")
 }
 
+/// Prefer the lighter interpolation schedule without applying Deck window defaults.
+pub fn prefer_ramp() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64")) || steam_deck()
+}
+
 impl Cadence {
     pub fn new(hz: f32) -> Self {
         let period = Duration::from_secs_f64(1. / f64::from(hz)).min(STEP);
@@ -380,12 +385,12 @@ impl Cadence {
         }
     }
 
-    pub fn sampling(&mut self, requested: Option<&std::ffi::OsStr>, deck_default: bool) {
-        // Only live Deck play on a supported display gets a different default.
+    pub fn sampling(&mut self, requested: Option<&std::ffi::OsStr>, ramp_default: bool) {
+        // Only live play on a supported display gets a different default.
         // Preserve the old fallback for explicit, unrecognised overrides.
         let mode = match requested {
             Some(s) => s.to_str().unwrap_or_default(),
-            None if deck_default && self.period.is_some() => "ramp",
+            None if ramp_default && self.period.is_some() => "ramp",
             None => "phased",
         };
         (self.budget.forced, self.budget.ramp) = match mode {
@@ -625,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn deck_default_needs_a_period_and_yields_to_every_override() {
+    fn ramp_default_needs_a_period_and_yields_to_every_override() {
         let mut c = Cadence::default();
         c.sampling(None, true);
         assert!(!c.budget.ramp && c.sample_phase().is_none());
