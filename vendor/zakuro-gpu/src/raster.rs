@@ -3139,10 +3139,21 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let (target_width, target_height) = (buffer_width, buffer_height);
     // drawing stays inside the viewport, its rows flipped on an upside down buffer
     let (bottom, top) = ((viewport_y.round() as i32).max(0), viewport_top.min(buffer_height as i32));
-    let (bottom, top) = match upside_down(registers) {
+    let (mut bottom, mut top) = match upside_down(registers) {
         true => (buffer_height as i32 - top, buffer_height as i32 - bottom),
         false => (bottom, top),
     };
+
+    let mut left = (viewport_x.round() as i32).max(0);
+    let mut right = viewport_right.min(buffer_width as i32);
+    // Mode 3 keeps the inside. PICA includes both corners, while both renderers exclude the right and top edges.
+    if registers[REG_SCISSOR_TEST] & 3 == 3 {
+        let (from, to) = (registers[REG_SCISSOR_START], registers[REG_SCISSOR_END]);
+        left = left.max((from & 0x3FF) as i32);
+        bottom = bottom.max((from >> 16 & 0x3FF) as i32);
+        right = right.min((to & 0x3FF) as i32 + 1).max(left);
+        top = top.min((to >> 16 & 0x3FF) as i32 + 1).max(bottom);
+    }
 
     // draws happen way more often than fills or transfers (thousands per second vs dozens),
     // so this stays at trace level to keep debug usable for spotting the rarer GX commands
@@ -3190,17 +3201,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let tex_env = resources.tex_env.read(registers);
     // the lighting only matters to a draw whose combiners read it
     let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
-    let mut left = (viewport_x.round() as i32).max(0);
-    let mut right = viewport_right.min(buffer_width as i32);
-    let (mut bottom, mut top) = (bottom, top);
-    // GPUREG_SCISSORTEST: mode 3 keeps only what's inside, corners inclusive
-    if registers[0x65] & 3 == 3 {
-        let (from, to) = (registers[0x66], registers[0x67]);
-        left = left.max((from & 0x3ff) as i32);
-        bottom = bottom.max((from >> 16 & 0x3ff) as i32);
-        right = right.min((to & 0x3ff) as i32 + 1).max(left);
-        top = top.min((to >> 16 & 0x3ff) as i32 + 1).max(bottom);
-    }
     let state = DrawState {
         target: ColorTarget {
             addr: target_addr,
@@ -3881,6 +3881,62 @@ mod tests {
                 let red = ColorFormat::Rgba8.decode(&raw) == [255, 0, 0, 255];
                 assert_eq!(red, row < 4, "row {row}, column {x}");
             }
+        }
+    }
+
+    #[test]
+    fn scissor_intersects_the_viewport_and_includes_the_last_pixel() {
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_XY] = 2 | (1 << 16);
+        registers[REG_VIEWPORT_WIDTH] = float24(2.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(3.0);
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let mut draw = |mode, start, end| {
+            registers[REG_SCISSOR_TEST] = mode;
+            registers[REG_SCISSOR_START] = start;
+            registers[REG_SCISSOR_END] = end;
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED))
+        };
+        assert_eq!(draw(0, 0, 0), 24);
+        assert_eq!(draw(3, 1 | (3 << 16), 3 | (7 << 16)), 8);
+        assert_eq!(draw(3, 5 | (6 << 16), 5 | (6 << 16)), 1);
+        assert_eq!(draw(3, 6, 7 | (7 << 16)), 0);
+        assert_eq!(draw(3, 4, 3 | (7 << 16)), 0);
+    }
+
+    #[test]
+    fn adjacent_scissors_keep_each_draw_in_its_own_columns() {
+        let check = |mut resources: Resources| {
+            let mut registers = target_registers();
+            let mut memory = ConsoleMemory::default();
+            registers[REG_SCISSOR_TEST] = 3;
+            for (x, color) in [(0, RED), (4, GREEN)] {
+                registers[REG_SCISSOR_START] = x | (1 << 16);
+                registers[REG_SCISSOR_END] = (x + 3) | (5 << 16);
+                rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, color));
+            }
+            #[cfg(feature = "vulkan")]
+            if let Some(hardware) = &mut resources.hardware {
+                hardware.sync(&mut memory, COLOR, 8 * 8 * 4).unwrap();
+            }
+            let pixels = pixels(&mut memory);
+            for row in 0..8 {
+                for x in 0..8 {
+                    let index = crate::format::morton_offset(x, row, 8, 1) as usize;
+                    let expected = match (row, x) {
+                        (2..=6, 0..=3) => [255, 0, 0, 255],
+                        (2..=6, _) => [0, 255, 0, 255],
+                        _ => [0; 4],
+                    };
+                    assert_eq!(pixels[index], expected, "row {row}, column {x}");
+                }
+            }
+        };
+        check(Resources::default());
+        #[cfg(feature = "vulkan")]
+        if let Ok(hardware) = hardware::Hardware::new() {
+            check(Resources { hardware: Some(hardware), ..Default::default() });
         }
     }
 
