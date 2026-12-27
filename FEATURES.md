@@ -93,7 +93,7 @@ The IV games include [the framework](adapters/framework.rs) in [Dagda's mods mod
 | [Linux architecture checks and packaging](scripts/linux_package.py) | Used | Used | Pin | `target`, `strip_debug`, `archive`. Validate platform and machine before assigning an artifact name. |
 | [Linux ARM64](scripts/build-linux-arm64.sh) | Used | Used | Pin | Build support alone gives no evidence of release or playability on the target. |
 | [Menu font subset](scripts/subset-font.py) | Tool | Tool | Part | Shared embedded subset. [Demonica's generator][sj-subset] separately emits only missing menu glyphs. |
-| [Candidate CI](.github/workflows/compatibility.yml) · [Ubuntu setup](scripts/ci.sh) and [tests](scripts/test.sh) | Tool | Tool | Tool | This workflow covers x64 for all three. The ARM64 matrix covers Mido and the IV games. It substitutes the candidate for each pin. |
+| [Local tests](scripts/test.sh) | Tool | Tool | Tool | Run `./scripts/test.sh` from Mido or `./engine/scripts/test.sh` from a game root. Each game uses its own engine checkout. |
 
 ## Code still in the games
 
