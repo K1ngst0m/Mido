@@ -31,6 +31,22 @@ pub use device::{PresentImage, SharedDevice};
 #[cfg(feature = "vulkan")]
 pub use raster::hardware::DisplayTexture;
 
+/// Let the current picture and its audio run ahead of speculative shader
+/// builds. Only call this on a dedicated, asynchronous compiler thread.
+#[cfg(any(feature = "vulkan", feature = "jit"))]
+fn background_compiler() {
+    // Linux tracks niceness per thread. Leave platforms where this can
+    // affect the whole process alone. A denied hint is harmless.
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn nice(increment: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: nice accepts a signed increment and takes no pointers.
+        unsafe { nice(9) };
+    }
+}
+
 /// how the GPU reaches guest memory
 pub trait GpuMemory {
     fn read(&mut self, addr: u32, out: &mut [u8]);

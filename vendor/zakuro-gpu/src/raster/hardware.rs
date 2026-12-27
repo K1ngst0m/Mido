@@ -1546,6 +1546,7 @@ fn compile(
     dynamic: Dynamic,
     depth_format: vk::Format,
 ) {
+    crate::background_compiler();
     let (queue, ready) = jobs;
     let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
     loop {

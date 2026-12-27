@@ -53,6 +53,8 @@ Use a cold desktop run with `ZAKURO_FRAGMENT_HINTS=0`, `ZAKURO_CPU_SHADERS=1` an
 
 A leading `+` also requests a translated mesh variant through `Gpu::prewarm_mesh`. Dagda reads its first field program from the player's RomFS. The engine uses the normal vertex cache, checks the live instructions and operands before use, and falls back on a miss. Only add a program after verifying the bound draw against a cold capture. Keep program bytes out of profiles.
 
+On Linux the Vulkan and vertex JIT compiler threads [lower their own scheduling priority](vendor/zakuro-gpu/src/lib.rs). The drawing thread keeps its priority, including when a shader must compile synchronously. For a cold scene compare time spent waiting for vertex work, the audio reserve and the point when each pipeline becomes available.
+
 Calling `compose_transfers` prepares the standard display pipelines ahead of the first paced frame. With both screens composed on a hybrid renderer, matching in-place RGB565 bloom transfers can [stay on the GPU](vendor/zakuro-gpu/src/raster/hardware/halve.rs). The regular path handles different layouts, stale surfaces and unrecognized overlaps. Verify the entire guest allocation including padding, plus real and interpolated light effects.
 
 At startup, [solid attachment uploads](vendor/zakuro-gpu/src/raster/hardware.rs) clear the full render target at its final scale. A CPU [display transfer](vendor/zakuro-gpu/src/lib.rs) can fill a linear screen directly from a uniform tiled source of the same size. Both paths compare every pixel, including alpha or stencil. Test a changed final pixel, a padded destination and depth readback before extending either case.
