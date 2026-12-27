@@ -261,11 +261,15 @@ pub struct Scanout {
     pub target_us: i64,
     observed: u8,
     direction: i8,
+    startup_us: i64,
 }
 
 #[cfg(target_os = "linux")]
 impl Scanout {
     pub fn align(&mut self, deadline: &mut Instant, lag: i64, startup: bool) {
+        if !startup {
+            self.startup_us = 0;
+        }
         // Zero means no feedback, including a system SDL without the hook.
         // A five-image FIFO can stay four refreshes behind after a
         // window reconfiguration. Keep tracking a sustained backlog.
@@ -274,9 +278,17 @@ impl Scanout {
         }
         let error = lag - self.target_us;
         self.observed = self.observed.saturating_add(1);
-        let shift = if self.observed == 4 && startup {
+        if self.observed == 4 && startup {
             log::debug!("display phase {lag} us target {}", self.target_us);
-            error.unsigned_abs().min(12000)
+            self.startup_us = error.clamp(-12_000, 12_000);
+        }
+        // A single 12 ms correction turns a 60 Hz interval into a 29 ms
+        // hold or a 5 ms burst. Converge over the remaining warm-up frames.
+        // Do not accumulate further feedback while that change is in flight.
+        let shift = if self.startup_us != 0 {
+            let step = self.startup_us.clamp(-1_000, 1_000);
+            self.startup_us -= step;
+            step
         } else if self.observed >= 12 {
             let sign = error.signum() as i8;
             if error.abs() < 1000 || self.direction * sign < 0 {
@@ -287,14 +299,15 @@ impl Scanout {
             if self.direction.abs() < 6 {
                 return;
             }
-            180
+            180 * error.signum()
         } else {
             return;
         };
-        if error > 0 {
-            *deadline += Duration::from_micros(shift);
+        let delta = Duration::from_micros(shift.unsigned_abs());
+        if shift > 0 {
+            *deadline += delta;
         } else {
-            *deadline -= Duration::from_micros(shift);
+            *deadline -= delta;
         }
     }
 }
@@ -626,6 +639,12 @@ mod tests {
         for lag in [0, 5100, 5100, 5100, 0, 5100] {
             scanout.align(&mut due, lag, true);
         }
+        assert_eq!(due, start - Duration::from_micros(1000));
+        scanout.align(&mut due, 0, true);
+        assert_eq!(due, start - Duration::from_micros(1000));
+        for _ in 0..4 {
+            scanout.align(&mut due, 9300, true);
+        }
         let aligned = start - Duration::from_micros(4200);
         assert_eq!(due, aligned);
         for lag in [9300; 12].into_iter().chain([90000, 26000, 9350, 9100]) {
@@ -638,6 +657,45 @@ mod tests {
         assert_eq!(due, aligned + Duration::from_micros(180));
         scanout.align(&mut due, 66_650, false);
         assert_eq!(due, aligned + Duration::from_micros(360));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_alignment_is_bounded_and_cannot_spill_into_live_play() {
+        let start = Instant::now();
+        for (lag, delta) in [(500, -11_900i64), (13_001, 601), (90_000, 12_000)] {
+            let mut scanout = Scanout {
+                target_us: 12_400,
+                ..Scanout::default()
+            };
+            let mut due = start;
+            for n in 0..24 {
+                let before = due;
+                scanout.align(&mut due, if n < 4 { lag } else { 12_400 }, true);
+                assert!(due.max(before) - due.min(before) <= Duration::from_millis(1));
+            }
+            let total = Duration::from_micros(delta.unsigned_abs());
+            assert_eq!(
+                due,
+                if delta > 0 {
+                    start + total
+                } else {
+                    start - total
+                }
+            );
+        }
+
+        let mut scanout = Scanout {
+            target_us: 12_400,
+            ..Scanout::default()
+        };
+        let mut due = start;
+        for _ in 0..4 {
+            scanout.align(&mut due, 32_000, true);
+        }
+        scanout.align(&mut due, 12_400, false);
+        assert_eq!(due, start + Duration::from_millis(1));
+        assert_eq!(scanout.startup_us, 0);
     }
 
     #[test]
