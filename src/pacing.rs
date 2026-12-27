@@ -1,5 +1,6 @@
 //! Timing on the guest, SDL audio and display clocks.
 //! The frontend chooses the reserve floor and interpolation policy.
+mod slow;
 use crate::Result;
 use sdl3::{
     audio::{AudioFormat, AudioSpec, AudioStreamOwner},
@@ -49,6 +50,7 @@ pub fn set_frequency(stream: &AudioStreamOwner, ratio: f32) -> Result<()> {
 
 #[derive(Default)]
 pub struct Playback {
+    slow: Option<slow::Slow>,
     pub playing: bool,
     pub starved: u64,
     pub discarded: u64,
@@ -74,6 +76,11 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// Use the effective guest backend. SDL can upload a CPU or a GPU image.
+    pub fn renderer(&mut self, gpu: bool) {
+        crate::support::backend("guest-renderer", if gpu { "vulkan" } else { "software" });
+        self.slow = (!gpu).then(slow::Slow::default);
+    }
     /// SDL reports a device callback in output frames and a queued
     /// stream in input bytes. Both games budget in guest stereo frames.
     pub fn open_audio(&mut self, sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
@@ -151,7 +158,15 @@ impl Playback {
             set_frequency(stream, speed * ratio)?;
         }
         let accepted = if queued < MAX_BUFFER {
-            stream.put_data_i16(samples.as_flattened())?;
+            let output = match &mut self.slow {
+                Some(slow) if speed == 1. => slow.adapt(samples, queued, Instant::now()),
+                Some(slow) => {
+                    slow.reset();
+                    samples
+                }
+                None => samples,
+            };
+            stream.put_data_i16(output.as_flattened())?;
             samples.len()
         } else {
             let first = self.discarded == 0;
@@ -192,6 +207,9 @@ impl Playback {
     }
 
     pub fn reset_clock(&mut self) {
+        if let Some(slow) = &mut self.slow {
+            slow.reset();
+        }
         self.adjustment = 0.;
         self.drift = 0.;
         self.ratio_ppm = 0;

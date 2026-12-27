@@ -325,6 +325,9 @@ impl Startup {
     }
     pub fn frame(&mut self, frame: u64) {
         self.frame = frame;
+        if frame == 601 {
+            crate::support::stage("startup complete");
+        }
         if frame == 1 {
             crate::support::stage("first tick");
         } else if frame.is_multiple_of(600) {
@@ -380,7 +383,16 @@ fn run_inner<T>(
     software: bool,
     mut session: impl FnMut(Renderer, &mut Startup) -> crate::Result<T>,
 ) -> crate::Result<T> {
-    let mut mode = Renderer::Shared;
+    let mut mode = if software {
+        match std::env::var("MIDO_RENDERER").as_deref() {
+            Ok("shared") => Renderer::Shared,
+            Ok("upload") => Renderer::Upload,
+            Ok("software") => Renderer::Software,
+            _ => crate::support::initial_renderer(),
+        }
+    } else {
+        Renderer::Shared
+    };
     loop {
         let mut start = Startup::default();
         crate::support::backend("renderer", &format!("{mode:?}"));

@@ -8,6 +8,72 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 static REPORT: OnceLock<Mutex<(File, usize)>> = OnceLock::new();
+use crate::presenter::Renderer;
+static RECOVERY: OnceLock<Renderer> = OnceLock::new();
+
+/// A failed session may leave no error message if it died inside the driver.
+/// Only switch on the next interactive launch, never by restarting live play.
+fn recovery(report: &str) -> Option<Renderer> {
+    if !report.lines().next()?.ends_with(" interactive=true") {
+        return None;
+    }
+    let mut next = None;
+    let mut vulnerable = false;
+    for line in report.lines() {
+        match line {
+            "renderer=Shared" => {
+                next = Some(Renderer::Upload);
+                vulnerable = true;
+            }
+            "renderer=Upload" => {
+                next = Some(Renderer::Software);
+                vulnerable = true;
+            }
+            "renderer=Software" | "guest-renderer=software" => next = None,
+            "startup complete" | "opening complete" => vulnerable = false,
+            "opening after name" => vulnerable = true,
+            "finished" | "interrupted" => return None,
+            "failed: GPU device lost" | "failed: Vulkan error" | "failed: GPU allocation" => {
+                return next
+            }
+            s if s.starts_with("failed:") => return None,
+            _ => {}
+        }
+    }
+    next.filter(|_| vulnerable)
+}
+
+pub(crate) fn initial_renderer() -> Renderer {
+    RECOVERY.get().copied().unwrap_or(Renderer::Shared)
+}
+
+#[test]
+fn abnormal_startup_and_opening_can_recover_on_the_next_launch() {
+    let boot = "IV interactive=true\nrenderer=Shared\nfirst tick";
+    assert_eq!(recovery(boot), Some(Renderer::Upload));
+    let live = format!("{boot}\nstartup complete");
+    let movie = format!("{live}\nopening after name");
+    assert_eq!(recovery(&live), None);
+    assert_eq!(recovery(&movie), Some(Renderer::Upload));
+    assert_eq!(recovery(&format!("{movie}\nopening complete")), None);
+    for end in [
+        "finished",
+        "interrupted",
+        "failed: DLC rejected",
+        "guest-renderer=software",
+    ] {
+        assert_eq!(recovery(&format!("{movie}\n{end}")), None);
+    }
+    assert_eq!(
+        recovery(&format!("{live}\nfailed: GPU device lost")),
+        Some(Renderer::Upload)
+    );
+    assert_eq!(
+        recovery(&movie.replace("Shared", "Upload")),
+        Some(Renderer::Software)
+    );
+    assert_eq!(recovery(&movie.replace("true", "false")), None);
+}
 const LIMIT: usize = 32 * 1024;
 
 fn root(game: &str) -> Option<PathBuf> {
@@ -18,7 +84,7 @@ fn root(game: &str) -> Option<PathBuf> {
             .join(game),
     )
 }
-fn start(dir: &Path) -> Option<PathBuf> {
+fn start(dir: &Path, interactive: bool) -> Option<PathBuf> {
     fs::create_dir_all(dir).ok()?;
     let mut logs = fs::read_dir(dir)
         .ok()?
@@ -44,14 +110,18 @@ fn start(dir: &Path) -> Option<PathBuf> {
                     .read_to_string(&mut report)
                     .is_ok()
                     && report.len() + 32 < LIMIT
-                    && !report.lines().any(|line| {
+                {
+                    if let Some(mode) = recovery(&report).filter(|_| interactive) {
+                        let _ = RECOVERY.set(mode);
+                    }
+                    if !report.lines().any(|line| {
                         line == "finished"
                             || line.starts_with("failed:")
                             || line.starts_with("panic")
                             || line == "interrupted"
-                    })
-                {
-                    let _ = writeln!(previous, "interrupted");
+                    }) {
+                        let _ = writeln!(previous, "interrupted");
+                    }
                 }
             }
         }
@@ -111,6 +181,7 @@ fn diagnosis(error: &str) -> &'static str {
     for (token, reason) in [
         ("device_lost", "GPU device lost"),
         ("device has been lost", "GPU device lost"),
+        ("out_of_device_memory", "GPU allocation"),
         ("out of memory", "out of memory"),
         ("permission denied", "permission denied"),
         ("os error 2)", "missing file"),
@@ -215,7 +286,7 @@ pub fn run(game: &'static str, version: &str, f: impl FnOnce() -> crate::Result<
         return;
     }
     let display = interactive();
-    let report = dir.as_deref().and_then(start);
+    let report = dir.as_deref().and_then(|d| start(d, display));
     if report.is_some() {
         let old = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |p| {

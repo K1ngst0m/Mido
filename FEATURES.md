@@ -228,3 +228,9 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [sj-texture-menu]: https://github.com/K1ngst0m/Demonica/blob/27182de0eca53b429d68e2a23a5aed24dbaf30eb/src/desktop/menu/textures.rs
 [sj-unpack]: https://github.com/K1ngst0m/Demonica/blob/27182de0eca53b429d68e2a23a5aed24dbaf30eb/src/compression.rs
 [ma-entry]: https://github.com/K1ngst0m/Masakado/blob/f82fc9d208e2da4593106886332ab36089584432/src/ui/entry.rs
+
+### Interrupted graphics sessions and software audio
+
+[Startup](src/presenter.rs) can try a separate GPU device on the next interactive launch after an interrupted shared startup, then software if the independent device also fails. The IV opening after name confirmation signals a second vulnerable interval. A normal exit clears the recovery path. Explicit `MIDO_RENDERER=shared`, `upload` or `software` selects the starting mode for diagnosis. Preserve the original report and compare the effective guest renderer.
+
+[Playback](src/pacing.rs) enables [waveform overlap](src/pacing/slow.rs) only for a software guest renderer running below real time at normal speed. All three adapters report the actual backend after boot. Check a slow section and the return to ordinary playback with an isolated output device. The guest audio trace is recorded before this correction.
