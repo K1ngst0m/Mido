@@ -1,6 +1,6 @@
 //! The titles copy the lit scene into a padded texture, then halve it
-//! three times. These overlapping transfers run on the CPU, which must
-//! only see the real image. Rebuild the glow for each presentation sample
+//! three times. Guest memory only gets the real image, even when halved
+//! on the GPU. Rebuild the glow for each presentation sample
 //! directly from its matching GPU copy, before the additive sprite draw.
 use super::*;
 
@@ -13,7 +13,7 @@ pub(super) struct Bloom {
 
 #[derive(Clone, Copy)]
 pub(super) struct Chain {
-    source: usize,
+    pub(super) source: usize,
     generation: u64,
     address: u32,
     width: u32,
@@ -58,7 +58,7 @@ impl Hardware {
     pub(super) fn bloom_views(
         &mut self,
         chain: Chain,
-        bound: &BoundTexture,
+        original: vk::Image,
     ) -> Result<Option<[vk::ImageView; 2]>, String> {
         let surface = &self.surfaces[chain.source];
         if !surface.twinned || surface.twin_generation != chain.generation {
@@ -68,11 +68,6 @@ impl Hardware {
             Some(self.surface_view(chain.source, true)),
             self.extra_view(chain.source),
         ];
-        let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
-        let Some(texture) = self.textures.get(&key) else {
-            return Ok(None);
-        };
-        let original = texture.image.image;
         self.end_rendering();
         if self.bloom.pipeline.is_none() {
             let shader = include_bytes!("../../../shaders/bloom.comp.spv");

@@ -37,6 +37,12 @@ pub(super) struct Warm {
     ready: QuickMap<ProgramKey, Compiled>,
     dirty: bool,
     hits: usize,
+    pub(super) mesh: Option<(ProgramKey, Vec<PipelineKey>)>,
+}
+
+fn valid_inputs(entry: u32, semantics: &[u32; SEMANTICS]) -> bool {
+    (entry as usize) < PROGRAM_SIZE
+        && semantics.iter().all(|&slot| slot < 64 || slot == MISSING || slot == ZERO)
 }
 
 impl Warm {
@@ -79,11 +85,7 @@ impl Warm {
                 _ => continue,
             };
             let semantics = std::array::from_fn(|_| words.next().unwrap());
-            if entry as usize >= PROGRAM_SIZE
-                || semantics
-                    .iter()
-                    .any(|&slot| slot >= 64 && slot != MISSING && slot != ZERO)
-            {
+            if !valid_inputs(entry, &semantics) {
                 continue;
             }
             let mut unit = ShaderUnit::default();
@@ -101,6 +103,36 @@ impl Warm {
                 ));
             }
         }
+    }
+
+    /// A title can identify the first large model's program in its own
+    /// RomFS before the guest uploads it. Use the same worker, cache and
+    /// byte comparison as a program retained from a previous session.
+    pub(super) fn anticipate(
+        &mut self,
+        key: ProgramKey,
+        unit: &ShaderUnit,
+        keys: Vec<PipelineKey>,
+        compiler: &mut Compiler,
+    ) {
+        if self.file.is_none()
+            || self.mesh.is_some()
+            || self.ready.contains_key(&key)
+            || !valid_inputs(key.1, &key.2)
+        {
+            return;
+        }
+        if let Some((_, seed)) = self.recent.iter().find(|(k, _)| *k == key) {
+            if !seed.matches(unit) {
+                return;
+            }
+            // open() already queued this translation.
+        } else {
+            self.request(key, unit);
+            let seed = &self.recent.back().unwrap().1;
+            let _ = compiler.send(Job::Warm(key, Arc::clone(seed)));
+        }
+        self.mesh = Some((key, keys));
     }
 
     pub(super) fn completed(&mut self, key: ProgramKey, result: Compiled) {
@@ -178,6 +210,16 @@ mod tests {
             file: Some("test.pica".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mesh_predictions_obey_the_same_limits_as_saved_programs() {
+        let mut semantics = [0; SEMANTICS];
+        semantics[..3].copy_from_slice(&[63, MISSING, ZERO]);
+        assert!(valid_inputs(PROGRAM_SIZE as u32 - 1, &semantics));
+        assert!(!valid_inputs(PROGRAM_SIZE as u32, &semantics));
+        semantics[SEMANTICS - 1] = 64;
+        assert!(!valid_inputs(0, &semantics));
     }
 
     #[test]

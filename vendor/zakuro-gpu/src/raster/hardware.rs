@@ -20,9 +20,11 @@ use std::thread;
 
 use ash::vk;
 mod bloom;
+mod halve;
 mod depth_scale;
 mod dialogue;
 mod display;
+mod fragments;
 mod staging;
 mod warm;
 
@@ -1440,6 +1442,7 @@ struct Compiler {
     outstanding: usize,
     /// the pipelines asked for, each only once
     asked: QuickSet<PipelineKey>,
+    predicted: QuickSet<PipelineKey>,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
@@ -1476,7 +1479,7 @@ impl Compiler {
                     .ok()
             })
             .collect();
-        Compiler { queue, made, outstanding: 0, asked: QuickSet::default(), threads }
+        Compiler { queue, made, outstanding: 0, asked: QuickSet::default(), predicted: QuickSet::default(), threads }
     }
 
     /// queues a generic pipeline ahead of the pipelines asked for, unless there are no threads, then it's not made till a draw needs it
@@ -1891,6 +1894,7 @@ pub struct Hardware {
     last_pipeline: Option<(PipelineKey, vk::Pipeline)>,
     /// Matching glow for the interpolated presentation samples.
     bloom: bloom::Bloom,
+    halves: halve::Halves,
     /// made the first time a display transfer runs here
     transfer: Option<Compute>,
     /// made the first time a texture gets read out of a depth buffer, w/ where the samples go on the way
@@ -2203,6 +2207,7 @@ impl Hardware {
                 pipelines: QuickMap::default(),
                 last_pipeline: None,
                 bloom: bloom::Bloom::default(),
+                halves: halve::Halves::default(),
                 transfer: None,
                 depth: None,
                 depth_scale: None,
@@ -2955,6 +2960,7 @@ impl Hardware {
     /// draws in between pictures into twins of the surfaces from now on, for frame interpolation, or stops, the twins no longer different
     pub(crate) fn set_twins(&mut self, twins: bool) {
         self.bloom.chain = None;
+        self.halves.current = None;
         if !twins {
             // what waits for them goes first, it may draw into them
             if self.recording {
@@ -3609,7 +3615,9 @@ impl Hardware {
             self.last_pipeline = Some((key, pipeline));
             return Ok(Some((pipeline, key.vertex)));
         }
+        self.compiler.prioritize_fragment(key);
         if !translating && self.compiler.asked.insert(key) {
+            fragments::log_key(&key);
             if let Some(pipeline) = self.cached(key) {
                 return Ok(Some((pipeline, key.vertex)));
             }
@@ -3971,6 +3979,25 @@ impl Hardware {
         }
     }
 
+    fn translation_module(&mut self, words: &[u32], source: &str) -> Option<vk::ShaderModule> {
+        if let Some(&module) = self.modules.get(source) {
+            return Some(module);
+        }
+        let info = vk::ShaderModuleCreateInfo::default().code(words);
+        // SAFETY: naga generated and validated the SPIR-V. The modules
+        // map keeps it alive through all outstanding compilations.
+        match unsafe { self.device.create_shader_module(&info, None) } {
+            Ok(module) => {
+                self.modules.insert(source.to_owned(), module);
+                Some(module)
+            }
+            Err(error) => {
+                log::warn!("could not create a translated program's module, {error}, interpreting it");
+                None
+            }
+        }
+    }
+
     fn take(&mut self, made: Made) {
         // a translation may have come in or gone back to the interpreter
         self.last_translation = None;
@@ -3978,28 +4005,26 @@ impl Hardware {
             Made::Warmed(key, result) => {
                 if let Ok(compiled) = result {
                     if !self.translated.contains_key(&key) {
+                        // Only create pipelines here. The translation is
+                        // selected after Warm::request compares the live
+                        // program and all operands at the first draw.
+                        if let Some((_, keys)) = self.warm.mesh.take_if(|(k, _)| *k == key) {
+                            if let Some(module) = self.translation_module(&compiled.0, &compiled.1) {
+                                self.compiler.predict_keys(keys.into_iter().map(|mut hint| {
+                                    hint.vertex = VertexStage::Translated(module);
+                                    hint.fragment[28] |= 2;
+                                    hint
+                                }), module);
+                            }
+                        }
                         self.warm.completed(key, compiled);
                     }
                 }
             }
             Made::Translated(key, Ok((words, source))) => {
-                let module = match self.modules.get(&source) {
-                    Some(&module) => module,
-                    None => {
-                        let info = vk::ShaderModuleCreateInfo::default().code(&words);
-                        // safe bc the words are SPIR-V naga made and validated
-                        match unsafe { self.device.create_shader_module(&info, None) } {
-                            Ok(module) => {
-                                self.modules.insert(source, module);
-                                module
-                            }
-                            Err(error) => {
-                                log::warn!("could not create a translated program's module, {error}, interpreting it");
-                                self.translated.insert(key, Translation::Failed);
-                                return;
-                            }
-                        }
-                    }
+                let Some(module) = self.translation_module(&words, &source) else {
+                    self.translated.insert(key, Translation::Failed);
+                    return;
                 };
                 self.translated.insert(key, Translation::Done(module));
             }
@@ -4335,15 +4360,15 @@ impl Hardware {
         // only the bits the shader reads, so draws that differ elsewhere share a pipeline
         let mut fragment = [0u32; FRAGMENT_CONSTANTS];
         for (i, base) in STAGE_REGISTERS.into_iter().enumerate() {
-            fragment[i] = r[base] & 0x0FFF_0FFF;
-            fragment[6 + i] = r[base + 1] & 0x0077_7FFF;
-            fragment[12 + i] = r[base + 2] & 0x000F_000F;
-            fragment[18 + i] = r[base + 4] & 0x0003_0003;
+            fragment[i] = r[base] & fragments::MASKS[0];
+            fragment[6 + i] = r[base + 1] & fragments::MASKS[1];
+            fragment[12 + i] = r[base + 2] & fragments::MASKS[2];
+            fragment[18 + i] = r[base + 4] & fragments::MASKS[3];
         }
-        fragment[24] = r[REG_UPDATE_BUFFER] & 0xFF00;
-        fragment[25] = texture_config & 0x2707;
+        fragment[24] = r[REG_UPDATE_BUFFER] & fragments::MASKS[4];
+        fragment[25] = texture_config & fragments::MASKS[5];
         fragment[26] = draw.lighting.is_some() as u32;
-        fragment[27] = r[REG_ALPHA_TEST] & 0x71;
+        fragment[27] = r[REG_ALPHA_TEST] & fragments::MASKS[7];
         fragment[28] = depth_flags | ((writes_depth as u32) * WRITES_DEPTH);
         // what stands in for a translated program's pipeline (the interpreter) has the program staged and bound anyway
         // what's dynamic gets set below instead of held by the pipeline
@@ -4491,8 +4516,15 @@ impl Hardware {
         for (unit, bound) in draw.textures.iter().enumerate() {
             match bound {
                 Some(bound) => {
-                    let filtering = match bound.drawn {
-                        Some(drawn) => {
+                    let glow = bound.drawn.as_ref().and_then(|t| self.glow_image(t));
+                    let mut original = None;
+                    let filtering = match (bound.drawn, glow) {
+                        (_, Some(mip)) => {
+                            (views[unit], twin_views[unit], extra_views[unit]) = (mip.view, mip.view, mip.view);
+                            original = Some(mip.image);
+                            Filtering::of(bound)
+                        }
+                        (Some(drawn), None) => {
                             if real {
                                 views[unit] = self.copy_texture(&drawn, bound, false)?;
                             }
@@ -4506,16 +4538,12 @@ impl Hardware {
                             }
                             Filtering::of(bound)
                         }
-                        None => {
+                        (None, None) => {
                             let (view, picture) = self.texture(bound)?;
                             (views[unit], twin_views[unit], extra_views[unit]) = (view, view, view);
-                            if let Some(chain) = bloom.filter(|_| {
-                                unit == 0 && picture.is_none() && (bound.width, bound.height, bound.levels) == (64, 64, 1)
-                            }) {
-                                if let Some([early, late]) = self.bloom_views(chain, bound)? {
-                                    twin_views[unit] = early;
-                                    extra_views[unit] = late;
-                                }
+                            if bloom.is_some() && unit == 0 && picture.is_none() && (bound.width, bound.height, bound.levels) == (64, 64, 1) {
+                                let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
+                                original = self.textures.get(&key).map(|texture| texture.image.image);
                             }
                             match picture {
                                 Some(smallest) => Filtering::picture(bound, smallest),
@@ -4523,6 +4551,12 @@ impl Hardware {
                             }
                         }
                     };
+                    if let (Some(chain), Some(original), 0) = (bloom, original, unit) {
+                        if let Some([early, late]) = self.bloom_views(chain, original)? {
+                            twin_views[unit] = early;
+                            extra_views[unit] = late;
+                        }
+                    }
                     let anisotropic = self.af > 1.0
                         && !ortho
                         && bound.drawn.is_none()
@@ -4903,6 +4937,8 @@ impl Hardware {
     /// drops what the GPU drew that guest memory lacks, memory having been put back like a save state had it,
     /// each buffer takes memory's bytes at its next use
     pub(crate) fn forget(&mut self) {
+        self.bloom.chain = None;
+        self.halves.current = None;
         // the heap starts over b4 the next draw
         self.arrays.clear();
         self.heap_used = HEAP_SIZE;
@@ -4957,6 +4993,12 @@ impl Hardware {
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
         let t = transfer;
         self.bloom.chain = self.bloom.chain.and_then(|chain| chain.next(t));
+        if let Some(chain) = self.bloom.chain {
+            if self.halve_in_place(memory, chain.source, t)? {
+                return Ok(true);
+            }
+        }
+        self.halves.current = None;
         let input_kind = Kind::Color(t.input_format);
         let output_kind = Kind::Color(t.output_format);
         let output_size = (t.output_width, t.output_height);
@@ -5095,6 +5137,7 @@ impl Hardware {
     /// on the CPU each one waited on the GPU, wrote the buffer back and sent the texture up again, ouch
     pub(crate) fn texture_copy<M: GpuMemory>(&mut self, memory: &mut M, copy: &TileCopy) -> Result<bool, String> {
         self.bloom.chain = None;
+        self.halves.current = None;
         let c = copy;
         // where in a buffer it reads, when it's whole tiles from the same place in each row of tiles into lines of tiles
         // as wide, x and the width in pixels, y and the rows in rows of memory from the buffer's start, then the output's width
@@ -5215,7 +5258,7 @@ impl Hardware {
             self.surfaces[target].twin_changed();
         }
         self.uploads = true;
-        if twinned && (copy_width, rows, out_width) == (480, 400, 512) && kind == Kind::Color(ColorFormat::Rgb565) {
+        if (twinned || self.halves.pipeline.is_some()) && (copy_width, rows, out_width) == (480, 400, 512) && kind == Kind::Color(ColorFormat::Rgb565) {
             self.bloom.chain = Some(bloom::Chain::start(target, self.surfaces[target].twin_generation, c.output));
         }
         self.surfaces[target].drew((0, rows));
@@ -5289,8 +5332,15 @@ impl Hardware {
             .max_by_key(|&(i, row)| (row + texture.height <= self.surfaces[i].height, newest(&self.surfaces[i], (row, row + texture.height))))
     }
 
+    pub(crate) fn holds_glow(&self, texture: &DrawnTexture) -> bool {
+        self.bloom.chain.is_some() && self.glow_image(texture).is_some()
+    }
+
     /// Number of leading texture rows supplied by the GPU surface.
     pub(crate) fn covered_rows(&self, texture: &DrawnTexture) -> u32 {
+        if self.holds_glow(texture) {
+            return texture.height;
+        }
         self.texture_source(texture).map_or(0, |(i, row)| (self.surfaces[i].height - row).min(texture.height))
     }
 
@@ -6096,9 +6146,10 @@ impl Hardware {
         }
     }
 
-    /// A successful display transfer closes the batch recorded in ScreenRef.
+    /// A transfer to the LCD closes the batch recorded in ScreenRef. An
+    /// in-place mip is still recording and must not publish the previous LCD.
     pub(crate) fn last_submission(&self) -> Option<u64> {
-        self.batch.checked_sub(1)
+        if self.recording { None } else { self.batch.checked_sub(1) }
     }
 
     /// hands the batch being recorded to the GPU w/o waiting for it
@@ -6578,7 +6629,7 @@ impl Drop for Hardware {
                     self.destroy_image(image);
                 }
             }
-            for image in self.bloom.images.iter().flatten() {
+            for image in self.bloom.images.iter().chain(&self.halves.images).flatten() {
                 self.destroy_image(image);
             }
             self.destroy_image(&self.blank);
@@ -6595,7 +6646,7 @@ impl Drop for Hardware {
             for buffer in [&self.display.ui, &self.display.output, &self.display.reduced].into_iter().flatten() {
                 self.destroy_buffer(buffer);
             }
-            for compute in [&self.display.movie, &self.display.grid, &self.display.compose, &self.display.direct[0], &self.display.direct[1], &self.transfer, &self.bloom.pipeline, &self.depth, &self.depth_scale, &self.upright, &self.upright_image]
+            for compute in [&self.display.movie, &self.display.grid, &self.display.compose, &self.display.direct[0], &self.display.direct[1], &self.transfer, &self.bloom.pipeline, &self.halves.pipeline, &self.depth, &self.depth_scale, &self.upright, &self.upright_image]
                 .into_iter()
                 .flatten()
             {

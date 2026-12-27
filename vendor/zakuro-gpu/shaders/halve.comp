@@ -1,0 +1,76 @@
+#version 450
+// glslc -O halve.comp -o halve.comp.spv
+// A tiled RGB565 transfer reads its full input before changing the first
+// quarter of the same guest allocation. Pass zero produces the native mip.
+// Pass one maps its tiles back to the wide render target in memory order.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform image2D wide;
+layout(binding = 1, rgba8) uniform image2D mip;
+layout(binding = 2, rgba8) uniform readonly image2D adjacent;
+layout(binding = 3, std430) readonly buffer Gap { uint words[]; };
+layout(push_constant) uniform Params {
+    int scale;
+    int gapWords;
+    int storeTiles;
+} pc;
+
+uvec3 rgb565(uvec3 c) {
+    uvec3 hi = c & uvec3(248, 252, 248);
+    return hi | (hi >> uvec3(5, 6, 5));
+}
+
+uvec4 rgba(vec4 c) {
+    return uvec4(round(c * 255.));
+}
+
+// The final rows of the power-of-two input can include the beginning of
+// another tiled render target. Each ABGR word supplies two RGB565 pixels.
+uvec3 padding(ivec2 p) {
+    int tile = (p.y / 8) * 64 + p.x / 8;
+    ivec2 a = p & 7;
+    int i = tile * 32 + (a.y & 1) + (a.x & 2) + ((a.y & 2) << 1)
+            + ((a.x & 4) << 1) + ((a.y & 4) << 2);
+    uint word;
+    if (i < pc.gapWords) {
+        word = words[i];
+    } else {
+        i -= pc.gapWords;
+        ivec2 pos = ivec2((i / 64) % 64, i / 4096) * 8;
+        pos += ivec2((i & 1) + ((i >> 1) & 2) + ((i >> 2) & 4),
+                     ((i >> 1) & 1) + ((i >> 2) & 2) + ((i >> 3) & 4));
+        pos.y = 511 - pos.y;
+        uvec4 c = rgba(imageLoad(adjacent, pos * pc.scale + pc.scale / 2));
+        word = (c.r << 24) | (c.g << 16) | (c.b << 8) | c.a;
+    }
+    uint v = word >> ((p.x & 1) * 16);
+    return rgb565(uvec3(v >> 8, v >> 3, v << 3));
+}
+
+ivec2 inWide(ivec2 p, int width) {
+    int tile = (p.y / 8) * (width / 8) + p.x / 8;
+    ivec2 q = ivec2(tile % 64, tile / 64) * 8 + (p & 7);
+    return ivec2(q.x, 399 - q.y) * pc.scale;
+}
+
+uvec3 readPixel(ivec2 p, int width) {
+    if (p.y >= 400)
+        return padding(ivec2(p.x, p.y - 400));
+    return rgb565(rgba(imageLoad(wide, inWide(p, width) + pc.scale / 2)).rgb);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int n = imageSize(mip).x;
+    if (pc.storeTiles == 0) {
+        ivec2 a = p * 2;
+        uvec3 sum = readPixel(a, 2*n) + readPixel(a + ivec2(1, 0), 2*n)
+                  + readPixel(a + ivec2(0, 1), 2*n) + readPixel(a + 1, 2*n);
+        imageStore(mip, p, vec4(vec3(rgb565((sum + 2) / 4)) / 255., 1.));
+    } else {
+        vec4 color = imageLoad(mip, p);
+        ivec2 pos = inWide(p, n);
+        for (int y = 0; y < pc.scale; ++y)
+            for (int x = 0; x < pc.scale; ++x)
+                imageStore(wide, pos + ivec2(x, y), color);
+    }
+}

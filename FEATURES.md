@@ -30,6 +30,7 @@ Public main branches reviewed on 2026-12-27 against [Mido 1158ce4](https://githu
 | [System](vendor/zakuro-core), [common types](vendor/zakuro-common) and [filesystem](vendor/zakuro-fs) | Used | Used | Used | Boot, input, services, audio, archives and layered files. Games select content, DLC and data roots. |
 | [GPU](vendor/zakuro-gpu) rendering, scale and interpolation | Used | Used | Used | [Device controls](vendor/zakuro-gpu/src/lib.rs) and [draw matching](vendor/zakuro-gpu/src/interpolation.rs). Keep HUD exclusions and scene detection local. |
 | [Vulkan pipeline cache](vendor/zakuro-gpu/src/raster/hardware.rs) and [vertex warm-up](vendor/zakuro-gpu/src/raster/hardware/warm.rs) | Used | Used | Used | [Hardware startup](vendor/zakuro-core/src/loader.rs) activates this path with caching available. Keep title, device and driver compatibility. The vertex cache stores translation inputs. |
+| [Fragment pipeline warm-up](vendor/zakuro-gpu/src/raster/hardware/fragments.rs) · `Gpu::prewarm_fragments` | Pin | Pin | Pin | Supply a title profile and the active layer attachment at desktop boot. Applies to CPU-placed geometry on dynamic-blend Vulkan devices, including hybrid rendering on Deck. See [collecting profiles](#fragment-profiles). |
 | [Scissor and viewport](vendor/zakuro-gpu/src/raster.rs) · [registers](vendor/zakuro-gpu/src/registers.rs) | Used | Used | Used | Includes the last pixel and distinguishes adjacent draws. |
 | [SDL startup and recovery](src/presenter.rs) · `run_with_software` | Used | Used | Used | Each main enters the renderer fallback sequence. Games decide which features need hardware. |
 | [Window composition](src/presenter.rs) · `FrameTexture`, `surface`, `target` | Used | Used | Used | Shared SDL/Vulkan target and lifetime. Keep drawable layout and pointer transforms paired. |
@@ -45,6 +46,16 @@ Public main branches reviewed on 2026-12-27 against [Mido 1158ce4](https://githu
 | [LZ11](src/art.rs) · `decompress` | Used | Used | Used | Shared bounds checks and decompression. [Demonica][sj-unpack] keeps its LZ10 and RLE30 formats and rejects zero sizes. |
 | [HUD sampling](src/art.rs) · `taps`, `over`, `sample_pairs` | Used | Used | Specific | Check premultiplication and pixel rounding against the intended rendering path. |
 | [Host keyboard requests](vendor/zakuro-core/src/lib.rs) | Used | Part | Specific | [Masakado][ma-main] retains a fixed applet answer. Its [playable naming grid][ma-entry] receives SDL text, backspace and enter and emits guest touches. |
+
+## Fragment profiles
+
+Use a cold desktop run with `ZAKURO_FRAGMENT_HINTS=0`, `ZAKURO_CPU_SHADERS=1` and `RUST_LOG=zakuro_gpu::fragments=debug` to collect first requests. Keep the numeric payload of each distinct line in the game's `profiles/usa.fragments`. Each line contains the depth attachment bit followed by 29 masked hexadecimal specialization values. Put frequently drawn states first. The loader reads up to 96 valid rows. A draw requesting a queued pipeline moves it ahead of unused predictions. The profile contains no shader program or driver cache.
+
+A leading `+` also requests a translated mesh variant through `Gpu::prewarm_mesh`. Dagda reads its first field program from the player's RomFS. The engine uses the normal vertex cache, checks the live instructions and operands before use, and falls back on a miss. Only add a program after verifying the bound draw against a cold capture. Keep program bytes out of profiles.
+
+Calling `compose_transfers` prepares the standard display pipelines ahead of the first paced frame. With both screens composed on a hybrid renderer, matching in-place RGB565 bloom transfers can [stay on the GPU](vendor/zakuro-gpu/src/raster/hardware/halve.rs). The regular path handles different layouts, stale surfaces and unrecognized overlaps. Verify the entire guest allocation including padding, plus real and interpolated light effects.
+
+Compare identical new and warm cache runs on the target device with the normal shader mode restored. Check the transition separately from steady play. Include both display layer configurations, a changed effect, input, audio reserve and saved data. Keep profiles in the consumer so titles can select their own scenes and update their hints independently.
 
 ## Content, language and saves
 

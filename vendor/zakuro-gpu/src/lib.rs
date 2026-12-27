@@ -764,6 +764,29 @@ impl Gpu {
         }
     }
 
+    /// Queue the title's common fragment states without blocking the first
+    /// draw. A filtered display uses a second color attachment.
+    #[cfg(feature = "vulkan")]
+    pub fn prewarm_fragments(&mut self, profile: &str, layered: bool) {
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.warm_fragments(profile, layered);
+        }
+    }
+
+    /// Also prepare marked fragment states with the title's usual mesh
+    /// shader. Only hybrid renderers ask for its program and output slots.
+    #[cfg(feature = "vulkan")]
+    pub fn prewarm_mesh(
+        &mut self,
+        profile: &str,
+        layered: bool,
+        load: impl FnOnce() -> Option<(shader::ShaderUnit, [u32; 24])>,
+    ) {
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.warm_mesh(profile, layered, load);
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     pub fn prewarm_display_layers(&mut self) {
         if let Some(hardware) = self.resources.hardware.as_mut() {
