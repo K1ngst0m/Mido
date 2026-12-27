@@ -23,6 +23,7 @@ fn start(dir: &Path) -> Option<PathBuf> {
     let mut logs = fs::read_dir(dir)
         .ok()?
         .flatten()
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
         .map(|f| f.path())
         .filter(|p| {
             p.file_name()
@@ -31,8 +32,36 @@ fn start(dir: &Path) -> Option<PathBuf> {
         })
         .collect::<Vec<_>>();
     logs.sort();
+    // A signal or an abort can bypass the Rust panic hook. The OS releases
+    // the lock when the process dies, including during SDL initialization.
+    if let Some(last) = logs.last() {
+        if let Ok(mut previous) = fs::OpenOptions::new().read(true).append(true).open(last) {
+            if previous.try_lock().is_ok() {
+                use std::io::Read;
+                let mut report = String::new();
+                if (&mut previous)
+                    .take(LIMIT as u64)
+                    .read_to_string(&mut report)
+                    .is_ok()
+                    && report.len() + 32 < LIMIT
+                    && !report.lines().any(|line| {
+                        line == "finished"
+                            || line.starts_with("failed:")
+                            || line.starts_with("panic")
+                            || line == "interrupted"
+                    })
+                {
+                    let _ = writeln!(previous, "interrupted");
+                }
+            }
+        }
+    }
     for p in logs.iter().take(logs.len().saturating_sub(9)) {
-        let _ = fs::remove_file(p);
+        if let Ok(f) = File::open(p) {
+            if f.try_lock().is_ok() {
+                let _ = fs::remove_file(p);
+            }
+        }
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -40,6 +69,7 @@ fn start(dir: &Path) -> Option<PathBuf> {
         .as_millis();
     let p = dir.join(format!("session-{now}-{}.log", std::process::id()));
     let f = File::create_new(&p).ok()?;
+    f.try_lock().ok()?;
     REPORT.set(Mutex::new((f, 0))).ok()?;
     Some(p)
 }

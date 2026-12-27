@@ -1,4 +1,6 @@
 """Linux archive conventions shared by the game packagers."""
+import hashlib
+from pathlib import Path
 import platform
 import shutil
 import subprocess
@@ -39,3 +41,24 @@ def archive(out, tree):
     with tarfile.open(path, "w:gz") as tar:
         tar.add(tree, arcname=tree.name, filter=archive_member)
     return path
+
+
+# https://github.com/VHSgunzo/uruntime/releases/download/v0.8.5/uruntime-appimage-squashfs-lite-x86_64
+URUNTIME_SHA256 = "95fcae18298788ee08e8fc29c4e33ac85dcd2b01fb631dda33d60b8ab8e5b4a5"
+
+
+def deck_appimage(tree, image, runtime):
+    """The Steam Linux Runtime may not provide fusermount."""
+    stub = runtime.read_bytes()
+    if hashlib.sha256(stub).hexdigest() != URUNTIME_SHA256:
+        raise ValueError("Expected uruntime-appimage-squashfs-lite-x86_64 v0.8.5")
+    shutil.copyfile(Path(__file__).with_name("LICENSE-uruntime"), tree / "LICENSE-uruntime")
+    payload = tree.parent / "root.squashfs"
+    subprocess.run(["mksquashfs", tree, payload, "-processors","1","-all-root", "-noappend", "-comp", "gzip"],
+                   check=True)
+    staged = tree.parent / image.name
+    with staged.open("wb") as out, payload.open("rb") as src:
+        out.write(stub)
+        shutil.copyfileobj(src, out)
+    staged.chmod(0o755)
+    staged.replace(image)

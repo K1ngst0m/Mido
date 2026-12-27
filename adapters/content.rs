@@ -55,3 +55,56 @@ fn local_choice_can_be_replaced_and_removed() -> mido::Result<()> {
 pub fn omitted(path: &Path) -> bool {
     path.as_os_str().is_empty() && !local_session(true)
 }
+
+/// Resolve only standalone defaults. Explicit input always wins and is never saved.
+pub fn fallback<T>(
+    data: &Path,
+    key: &str,
+    enabled: bool,
+    explicit: bool,
+    validate: impl FnOnce(&Path) -> mido::Result<T>,
+) -> mido::Result<Option<T>> {
+    if !enabled || explicit {
+        return Ok(None);
+    }
+    read(data, key)?.as_deref().map(validate).transpose()
+}
+
+/// Cancel and validation errors leave the old choice untouched. Removal drops
+/// the reference alone. Only the game knows how to check its title and region.
+pub fn change<T>(
+    data: &Path,
+    key: &str,
+    remove: bool,
+    pick: impl FnOnce() -> mido::Result<Option<PathBuf>>,
+    validate: impl FnOnce(&Path) -> mido::Result<T>,
+) -> mido::Result<Option<Option<T>>> {
+    if remove {
+        remember(data, key, None)?;
+        return Ok(Some(None));
+    }
+    let Some(path) = pick()? else { return Ok(None) };
+    let checked = validate(&path)?;
+    remember(data, key, Some(&path))?;
+    Ok(Some(Some(checked)))
+}
+#[test]
+fn failed_choice_preserves_the_previous_file() -> mido::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path();
+    let original = data.join("good.cia");
+    remember(data, "dlc.toml", Some(&original))?;
+    let fail = |_: &Path| -> mido::Result<()> { Err("wrong title".into()) };
+    assert!(change(
+        data,
+        "dlc.toml",
+        false,
+        || Ok(Some(data.join("bad.cia"))),
+        fail
+    )
+    .is_err());
+    assert!(change(data, "dlc.toml", false, || Ok(None), fail)?.is_none());
+    assert!(fallback(data, "dlc.toml", true, true, fail)?.is_none());
+    assert_eq!(read(data, "dlc.toml")?, Some(original));
+    Ok(())
+}

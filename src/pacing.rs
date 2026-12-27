@@ -25,6 +25,20 @@ pub fn callback_frames(hz: i32, frames: i32) -> usize {
     (AUDIO_SAMPLE_RATE as f64 * f64::from(frames) / f64::from(hz)).ceil() as usize
 }
 
+/// Muting affects playback only. Preserve both the user's volume and guest PCM.
+pub fn gain(volume: u8, mute: bool) -> f32 {
+    if mute {
+        0.0
+    } else {
+        f32::from(volume.min(100)) / 100.0
+    }
+}
+#[test]
+fn mute_does_not_change_the_saved_level() {
+    assert_eq!(gain(35, true), 0.);
+    assert_eq!(gain(35, false), 0.35);
+    assert_eq!(gain(255, false), 1.);
+}
 pub fn set_frequency(stream: &AudioStreamOwner, ratio: f32) -> Result<()> {
     // SDL synchronizes with its device thread. The owner outlives this call.
     if !unsafe { sdl3::sys::audio::SDL_SetAudioStreamFrequencyRatio(stream.raw(), ratio) } {
