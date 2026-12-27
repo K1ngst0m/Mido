@@ -124,6 +124,9 @@ impl Playback {
         }
         if self.depleted(queued) {
             self.starved += 1;
+            if self.starved.is_power_of_two() {
+                crate::support::audio(self.starved, self.discarded, self.callback_frames);
+            }
             log::debug!("Playback starved with {frames} input frames, no playable output");
             stream.pause()?;
             self.playing = false;
@@ -137,7 +140,11 @@ impl Playback {
             stream.put_data_i16(samples.as_flattened())?;
             samples.len()
         } else {
+            let first = self.discarded == 0;
             self.discarded += samples.len() as u64;
+            if first {
+                crate::support::audio(self.starved, self.discarded, self.callback_frames);
+            }
             0
         };
         if !self.playing && queued + (accepted as f32 / speed) as usize >= self.target() {

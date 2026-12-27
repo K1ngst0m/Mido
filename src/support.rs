@@ -52,6 +52,12 @@ fn append(text: &str, terminal: bool) {
         }
     }
 }
+pub(crate) fn audio(refills: u64, discarded: u64, callback: usize) {
+    append(
+        &format!("audio refills={refills} discarded={discarded} callback_samples={callback}"),
+        false,
+    );
+}
 pub fn tick(frame: u64) {
     append(&format!("tick={frame}"), false);
 }

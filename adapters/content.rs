@@ -51,42 +51,7 @@ fn local_choice_can_be_replaced_and_removed() -> mido::Result<()> {
     Ok(())
 }
 
-/// Confirm before forgetting an existing local selection. The running
-/// guest keeps its open archive until a new session starts.
-pub enum Action {
-    Cancel,
-    Choose,
-    Forget,
-}
-pub fn action(
-    window: &sdl3::video::Window,
-    name: &str,
-    current: Option<&Path>,
-) -> mido::Result<Action> {
-    use sdl3::messagebox::*;
-    let Some(path) = current else {
-        return Ok(Action::Choose);
-    };
-    let buttons = [
-        ButtonData {
-            flags: MessageBoxButtonFlag::ESCAPEKEY_DEFAULT,
-            button_id: 0,
-            text: "Cancel",
-        },
-        ButtonData {
-            flags: MessageBoxButtonFlag::RETURNKEY_DEFAULT,
-            button_id: 1,
-            text: "Replace",
-        },
-        ButtonData {
-            flags: MessageBoxButtonFlag::empty(),
-            button_id: 2,
-            text: "Remove",
-        },
-    ];
-    Ok(match show_message_box(MessageBoxFlag::INFORMATION,&buttons,name,&format!("{}\nChanges apply on the next launch. Removing this selection keeps the original file.",path.display()),Some(window),None)?{
-        ClickedButton::CustomButton(b) if b.button_id==1=>Action::Choose,
-        ClickedButton::CustomButton(b) if b.button_id==2=>Action::Forget,
-        _=>Action::Cancel
-    })
+/// Empty optional placeholders from the launcher have the same meaning as omitted inputs.
+pub fn omitted(path: &Path) -> bool {
+    path.as_os_str().is_empty() && !local_session(true)
 }

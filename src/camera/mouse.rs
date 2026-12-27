@@ -178,7 +178,7 @@ impl Capture {
             self.release(window, mouse);
             return Default::default();
         }
-        if !self.captured {
+        if !self.captured || !mouse.relative_mouse_mode(window) {
             // SDL flushes pending motion when entering relative mode.
             mouse.set_relative_mouse_mode(window, true);
             self.captured = mouse.relative_mouse_mode(window);
