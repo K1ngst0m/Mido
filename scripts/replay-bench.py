@@ -370,7 +370,7 @@ def user_tree(path):
     return {str(p.relative_to(path)): digest(p) for p in path.rglob("*") if p.is_file()}
 
 
-def profile(data, tape, user, seed, cache, *, discovery=False):
+def profile(data, tape, user, seed, cache, *, discovery=False, game=None, sampling=None):
     with tape.open() as stream:
         if not re.fullmatch(r"clock [0-9]+", stream.readline().strip()):
             raise ValueError("A fixed recording clock is required")
@@ -381,10 +381,18 @@ def profile(data, tape, user, seed, cache, *, discovery=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith((
         "RL_", "RECOMPLAUNCHER_", "DAGDA_", "MASAKADO_", "DEMONICA_", "ZAKURO_", "MIDO_",
         "SteamAppId", "SteamGameId"))}
+    # A global Mesa directory overrides XDG_CACHE_HOME and can turn a
+    # nominally cold run into a warm one on the Deck.
+    env.pop("MESA_SHADER_CACHE_DIR", None)
+    if sampling:
+        prefix = {"iv": "MASAKADO", "iva": "DAGDA", "sj": "DEMONICA"}[game]
+        env[prefix + "_SAMPLING"] = sampling
     if cache and discovery:
         cache.mkdir(parents=True, exist_ok=True)
         (data/"cache").symlink_to(cache.resolve(), target_is_directory=True)
     elif cache:
+        if not cache.is_dir() or not any(cache.iterdir()):
+            raise ValueError("Warm runs require a populated private cache")
         # Driver and game caches can both change on exit. Mutating the
         # primer makes a second measured run warmer than the first one.
         if (data/"cache").resolve().is_relative_to(cache.resolve()):
@@ -484,16 +492,13 @@ def record(args):
     user = args.fixture / "user"
     if digest(tape) != route["sha"]:
         raise ValueError("Recording differs from plan")
-    if args.cache and (not args.cache.is_dir() or not any(args.cache.iterdir())):
-        raise ValueError("Warm runs require a populated private cache")
     args.directory.mkdir(parents=True)
     log = args.directory/"log"
     with tempfile.TemporaryDirectory(dir=args.directory) as temp:
         data = Path(temp).resolve()
-        env = profile(data, tape, user if user.exists() else None, route["seed"], args.cache)
+        env = profile(data, tape, user if user.exists() else None, route["seed"], args.cache,
+                      game=game, sampling=args.sampling)
         primer = fingerprint(user_tree(data/"cache")) if args.cache else None
-        if args.sampling:
-            env[("MASAKADO" if game == "iv" else "DAGDA") + "_SAMPLING"] = args.sampling
         command = replay_command(args, data, tape, frames)
         if game == "iv":
             command.append("--hd" if args.hd else "--no-hd")
@@ -562,7 +567,8 @@ def sj(args):
     args.directory.mkdir(parents=True)
     with tempfile.TemporaryDirectory(dir=args.directory) as tmp:
         data = Path(tmp).resolve()
-        env = profile(data, tape, user, seed, args.cache)
+        env = profile(data, tape, user, seed, args.cache, game="sj", sampling=args.sampling)
+        primer = fingerprint(user_tree(data/"cache")) if args.cache else None
         command = [args.binary.resolve(strict=True), "--game", args.rom.resolve(strict=True),
                    "--data", data, "--raw-replay", tape, "--frames", str(args.frames),
                    "--trace", "--interpolation", "--fullscreen", "--resolution", str(args.scale)]
@@ -595,6 +601,7 @@ def sj(args):
         result = sj_stats(data/"mido.tsv", args.frames, args.skip, int(fields["presented"]))
         result.update(campaign=campaign, binary=digest(args.binary), seed=seed, tape=digest(tape),
                       frames=args.frames, skip=args.skip, scale=args.scale, hd_font=args.hd_font,
+                      sampling=args.sampling, primer_sha256=primer,
                       art=fields["art"], audio=fields.get("audio_driver", "unavailable"),
                       pack=pack if args.hd else None, user_decoded=int(fields.get("user_decoded", 0)),
                       cache="warm" if args.cache else "cold", pcm=fields["pcm_sha256"],
@@ -624,7 +631,6 @@ def main():
     run.add_argument("fixture", type=Path, help="Private inputs.txt and matching user/ directory")
     run.add_argument("directory", type=Path, help="New results directory for this trial")
     run.add_argument("--display", required=True, help="Label for the test display, e.g. 1280x800@60")
-    run.add_argument("--sampling", choices=("phased", "ramp", "adaptive", "midpoint"))
     caches = run.add_mutually_exclusive_group()
     caches.add_argument("--cache", type=Path, help="Copy a warmed cache for this trial, otherwise start cold")
     caches.add_argument("--keep-cache", action="store_true", help="Keep the cold run's cache/ for warm repeats")
@@ -650,6 +656,10 @@ def main():
     cache.add_argument("--cache", type=Path, help="Copy the primer cache for a warm run")
     cache.add_argument("--keep-cache", action="store_true")
     single.set_defaults(action=sj, power=None)
+    for command in (run, single):
+        command.add_argument("--sampling", choices=("phased", "ramp", "adaptive", "midpoint"),
+                             help="Use ramp to match live interpolated play on Steam Deck at 60 Hz. "
+                                  "Omit to preserve the replay default.")
     for command in (run, scan, single):
         command.add_argument("--binary", type=Path, required=True)
         command.add_argument("--rom", type=Path, required=True)
