@@ -197,16 +197,20 @@ impl Playback {
         // a new scene is being prepared.
         let error = (queued as f32 - self.target() as f32) / AUDIO_SAMPLE_RATE as f32;
         // A 60 Hz display and the guest periodically differ by one
-        // picture. Following that whole queue swing with the resampler
-        // makes sustained notes waver. Learn the device offset slowly
-        // inside one tick, recovering faster outside the normal swing.
+        // picture. The normal swing is one tick peak to peak, centred
+        // on the target. Follow the device clock slowly within that band.
+        // Outside it a persistent offset can spend the reserve before the
+        // next short gap in guest PCM. Integrate only the filtered excess
+        // faster, without increasing latency or the playback rate limit.
         self.adjustment += (error - self.adjustment) / 48.;
         let tick = STEP.as_secs_f32();
-        let excess = self.adjustment - self.adjustment.clamp(-tick, tick);
+        let half = tick * 0.5;
+        let excess = self.adjustment - self.adjustment.clamp(-half, half);
         let proportional = self.adjustment / 8. + excess / 2.;
         let correction = proportional + self.drift;
         if correction.abs() < 0.01 || self.adjustment * correction < 0. {
-            self.drift = (self.drift + self.adjustment * tick / 64.).clamp(-0.01, 0.01);
+            let learn = self.adjustment / 64. + excess / 4.;
+            self.drift = (self.drift + learn * tick).clamp(-0.01, 0.01);
         }
         1. + (proportional + self.drift).clamp(-0.01, 0.01)
     }
@@ -956,6 +960,49 @@ mod tests {
                 }
             }
             assert!((total / 600. - PREBUFFER as f64).abs() < 2.);
+        }
+    }
+
+    #[test]
+    fn a_short_mixer_gap_does_not_empty_the_device_on_a_fast_clock() {
+        let hz = AUDIO_SAMPLE_RATE as f64;
+        let tick = STEP.as_secs_f64();
+        let block = callback_frames(44_100, 1024);
+        // Source PCM arrives in packets of 160 frames. During a scene
+        // change six packets are absent, including a whole silent tick.
+        // No compensating burst or artificial silence follows.
+        let packets = |i: usize| (i as f64 * tick * hz / 160.).floor() as usize;
+        for rate in [0.9935, 1., 1.0065, 1.008] {
+            for phase in 0..20 {
+                let mut playback = Playback {
+                    callback_frames: block,
+                    ..Default::default()
+                };
+                let mut queued = playback.target().next_multiple_of(160) as f64;
+                let mut callbacks = f64::from(phase) / 20.;
+                let mut ratio = 1.;
+                let mut missing = 6;
+                for i in 26..=1180 {
+                    // One extra display interval every 354 ticks to track
+                    // the guest clock at 60 Hz.
+                    let periods = if i % 354 == 195 { 2. } else { 1. };
+                    callbacks += periods * rate * hz / (60. * block as f64);
+                    queued -= callbacks.floor() * block as f64 * ratio;
+                    callbacks = callbacks.fract();
+                    assert!(queued > 7., "rate {rate} phase {phase} tick {i}: {queued}");
+                    assert!(queued < MAX_BUFFER as f64);
+                    let mut batch = packets(i) - packets(i - 1);
+                    if i >= 557 {
+                        let lost = batch.min(missing);
+                        missing -= lost;
+                        batch -= lost;
+                    }
+                    if batch > 0 {
+                        ratio = f64::from(playback.ratio(queued.round() as usize));
+                        queued += (batch * 160) as f64;
+                    }
+                }
+            }
         }
     }
 
