@@ -43,7 +43,7 @@ impl Slow {
         }
         // Keep one slow pair and one callback in reserve. Do not accumulate
         // latency on the cheap tick or carry a large backlog into normal play.
-        let target = (pair + PREBUFFER / 2).clamp(PREBUFFER, MAX_BUFFER - 1);
+        let target = (pair + PREBUFFER / 2).clamp(PREBUFFER, MAX_BUFFER - 1280);
         let wanted = target.saturating_sub(queued).min(input.len() * 5);
         if wanted < input.len() + 96 {
             return input;
@@ -53,16 +53,11 @@ impl Slow {
     }
 }
 
-fn expand(input: &[Stereo], wanted: usize, dst: &mut Vec<Stereo>) {
+fn period(input: &[Stereo], max_lag: usize) -> usize {
     const OVERLAP: usize = 96;
-    dst.clear();
-    dst.extend_from_slice(input);
     let end = input.len() - OVERLAP;
     let tail = &input[end..];
-    // Choose one period for both channels. Crossfade into a matching earlier
-    // part of this same block. The output always ends at the original endpoint.
-    let max_lag = end.min(wanted - input.len()).min(480);
-    let lag = (OVERLAP..=max_lag)
+    (OVERLAP..=max_lag)
         .min_by_key(|&lag| {
             (0..OVERLAP)
                 .step_by(3)
@@ -73,7 +68,18 @@ fn expand(input: &[Stereo], wanted: usize, dst: &mut Vec<Stereo>) {
                 })
                 .sum::<i64>()
         })
-        .unwrap();
+        .unwrap()
+}
+
+fn expand(input: &[Stereo], wanted: usize, dst: &mut Vec<Stereo>) {
+    const OVERLAP: usize = 96;
+    dst.clear();
+    dst.extend_from_slice(input);
+    let end = input.len() - OVERLAP;
+    // Choose one period for both channels. Crossfade into a matching earlier
+    // part of this same block. The output always ends at the original endpoint.
+    let max_lag = end.min(wanted - input.len()).min(480);
+    let lag = period(input, max_lag);
     while dst.len() + lag <= wanted {
         let start = dst.len() - OVERLAP;
         for (i, s) in dst[start..].iter_mut().enumerate() {
@@ -117,4 +123,118 @@ fn slow_pairs_only_and_no_debt_after_pause() {
     assert_eq!(slow.adapt(&pcm, MAX_BUFFER, now), pcm);
     slow.reset();
     assert_eq!(slow.adapt(&pcm, 0, now), pcm);
+}
+
+// SDL owns the audio thread. Stream destruction synchronizes with the last
+// callback. Keep its state at a fixed address until after that destruction.
+pub struct Output {
+    stream: sdl3::audio::AudioStreamOwner,
+    gap: std::sync::OnceLock<Box<std::sync::Mutex<Gap>>>,
+}
+impl std::ops::Deref for Output {
+    type Target = sdl3::audio::AudioStreamOwner;
+    fn deref(&self) -> &Self::Target {
+        &self.stream
+    }
+}
+
+#[derive(Default)]
+struct Gap {
+    tail: Vec<Stereo>,
+    used: usize,
+    supplied: u64,
+    missed: u64,
+}
+impl Output {
+    pub(super) fn new(stream: sdl3::audio::AudioStreamOwner) -> Self {
+        Self {
+            stream,
+            gap: Default::default(),
+        }
+    }
+    pub(super) fn prepare(&self, pcm: &[Stereo]) -> crate::Result<()> {
+        if self.gap.get().is_none() {
+            let state = self.gap.get_or_init(Default::default);
+            // SAFETY: the box stays put even when Output moves. The stream
+            // field is dropped first. The callback never owns the box.
+            if !unsafe {
+                sdl3::sys::audio::SDL_SetAudioStreamGetCallback(
+                    self.raw(),
+                    Some(bridge),
+                    std::ptr::from_ref(state.as_ref()).cast_mut().cast(),
+                )
+            } {
+                return Err(sdl3::get_error().into());
+            }
+        }
+        let mut state = self
+            .gap
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.tail.clear();
+        state.used = 0;
+        if pcm.len() >= 240 {
+            // Prepare one matching period off the audio thread. Only the
+            // missing part of a callback is submitted, rounded to a period.
+            let block = &pcm[pcm.len().saturating_sub(576)..];
+            let lag = period(block, (block.len() - 96).min(480));
+            state.tail.extend_from_slice(&block[block.len() - lag..]);
+        }
+        Ok(())
+    }
+    pub(super) fn covered(&self) -> bool {
+        self.gap.get().is_some_and(|state| {
+            state
+                .lock()
+                .is_ok_and(|s| !s.tail.is_empty() && s.used < MAX_BUFFER)
+        })
+    }
+}
+impl Drop for Output {
+    fn drop(&mut self) {
+        if let Some(state) = self.gap.get() {
+            let _ = self.stream.pause();
+            if let Ok(s) = state.lock() {
+                eprintln!(
+                    "software_audio bridge_frames={} short_callbacks={}",
+                    s.supplied, s.missed
+                );
+            }
+        }
+    }
+}
+unsafe extern "C" fn bridge(
+    data: *mut std::ffi::c_void,
+    stream: *mut sdl3::sys::audio::SDL_AudioStream,
+    missing: i32,
+    _total: i32,
+) {
+    if missing <= 0 {
+        return;
+    }
+    // SAFETY: see Output::prepare. SDL calls with the stream locked and
+    // explicitly allows putting source data from this callback.
+    let state = unsafe { &*data.cast::<std::sync::Mutex<Gap>>() };
+    let Ok(mut s) = state.lock() else { return };
+    if s.tail.is_empty() {
+        return;
+    }
+    let mut need = missing as usize;
+    // Never loop indefinitely across a pause or a hung game.
+    while need > 0 && s.used < MAX_BUFFER {
+        let bytes = std::mem::size_of_val(s.tail.as_slice());
+        if !unsafe {
+            sdl3::sys::audio::SDL_PutAudioStreamData(stream, s.tail.as_ptr().cast(), bytes as i32)
+        } {
+            break;
+        }
+        s.used += s.tail.len();
+        s.supplied += s.tail.len() as u64;
+        need = need.saturating_sub(bytes);
+    }
+    if need > 0 {
+        s.missed += 1;
+    }
 }

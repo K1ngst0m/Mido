@@ -6,6 +6,7 @@ use sdl3::{
     audio::{AudioFormat, AudioSpec, AudioStreamOwner},
     render::WindowCanvas,
 };
+pub use slow::Output;
 use std::time::{Duration, Instant};
 use zakuro_core::{kernel::thread::CPU_CLOCK_HZ, AUDIO_SAMPLE_RATE, CYCLES_PER_FRAME};
 
@@ -83,7 +84,7 @@ impl Playback {
     }
     /// SDL reports a device callback in output frames and a queued
     /// stream in input bytes. Both games budget in guest stereo frames.
-    pub fn open_audio(&mut self, sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
+    pub fn open_audio(&mut self, sdl: &sdl3::Sdl) -> Result<Output> {
         let hz = AUDIO_SAMPLE_RATE.round() as i32;
         let spec = AudioSpec {
             freq: Some(hz),
@@ -106,7 +107,7 @@ impl Playback {
             self.callback_frames
         );
         log::debug!("Playback stream input/output: {:?}", stream.get_format());
-        Ok(stream)
+        Ok(Output::new(stream))
     }
 
     fn observe_queue(&mut self, frames: usize, speed: f32, extra: usize) -> usize {
@@ -128,7 +129,7 @@ impl Playback {
     /// speeds and any additional reserve are chosen by the game adapter.
     pub fn push_audio(
         &mut self,
-        stream: &AudioStreamOwner,
+        stream: &Output,
         samples: &[[i16; 2]],
         speed: f32,
         extra: usize,
@@ -143,7 +144,7 @@ impl Playback {
         if measure || self.playing && queued < PREBUFFER {
             self.available = stream.available_bytes()?;
         }
-        if self.depleted(queued) {
+        if self.depleted(queued) && !stream.covered() {
             self.starved += 1;
             if self.starved.is_power_of_two() {
                 crate::support::audio(self.starved, self.discarded, self.callback_frames);
@@ -158,6 +159,9 @@ impl Playback {
             set_frequency(stream, speed * ratio)?;
         }
         let accepted = if queued < MAX_BUFFER {
+            if self.slow.is_some() {
+                stream.prepare(if speed == 1. { samples } else { &[] })?;
+            }
             let output = match &mut self.slow {
                 Some(slow) if speed == 1. => slow.adapt(samples, queued, Instant::now()),
                 Some(slow) => {
