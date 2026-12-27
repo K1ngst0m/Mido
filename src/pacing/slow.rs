@@ -41,10 +41,9 @@ impl Slow {
         if pair < (AUDIO_SAMPLE_RATE * 0.042) as usize || input.len() < 240 {
             return input;
         }
-        // Keep one slow pair and one callback in reserve. Do not accumulate
-        // latency on the cheap tick or carry a large backlog into normal play.
-        let target = (pair + PREBUFFER / 2).clamp(PREBUFFER, MAX_BUFFER - 1280);
-        let wanted = target.saturating_sub(queued).min(input.len() * 5);
+        // Leave space for catch-up ticks after a movie or a slow draw.
+        // SDL handles the unpredictable remainder only on actual demand.
+        let wanted = PREBUFFER.saturating_sub(queued).min(input.len() * 4);
         if wanted < input.len() + 96 {
             return input;
         }
@@ -119,7 +118,9 @@ fn slow_pairs_only_and_no_debt_after_pause() {
         assert_eq!(slow.adapt(&pcm, 0, now), pcm);
     }
     now += Duration::from_millis(90);
-    assert!(slow.adapt(&pcm, 0, now).len() > pcm.len());
+    let stretched = slow.adapt(&pcm, 0, now).len();
+    assert!(stretched > pcm.len() && stretched <= PREBUFFER);
+    assert_eq!(slow.adapt(&pcm, PREBUFFER, now), pcm);
     assert_eq!(slow.adapt(&pcm, MAX_BUFFER, now), pcm);
     slow.reset();
     assert_eq!(slow.adapt(&pcm, 0, now), pcm);

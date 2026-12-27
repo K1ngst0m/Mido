@@ -139,7 +139,17 @@ impl Playback {
         if samples.is_empty() {
             return Ok(0);
         }
-        let frames = stream.queued_bytes()? as usize / STEREO_BYTES;
+        let mut frames = stream.queued_bytes()? as usize / STEREO_BYTES;
+        // A burst of cheap catch-up ticks can outrun the device after a long
+        // software draw. Give the next callback a chance to consume the queue
+        // before dropping real samples. Never block on a stopped device.
+        if frames >= MAX_BUFFER && self.slow.is_some() && self.playing && speed == 1. {
+            let limit = Instant::now() + Duration::from_millis(25);
+            while frames >= MAX_BUFFER && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(1));
+                frames = stream.queued_bytes()? as usize / STEREO_BYTES;
+            }
+        }
         let queued = self.observe_queue(frames, speed, extra);
         if measure || self.playing && queued < PREBUFFER {
             self.available = stream.available_bytes()?;
