@@ -70,6 +70,7 @@ impl Playback {
             format: Some(AudioFormat::s16_sys()),
         };
         let audio = sdl.audio()?;
+        crate::support::backend("audio", audio.current_audio_driver());
         let device = audio.open_playback_device(&spec)?;
         if let Ok((actual, Some(frames))) = device.format() {
             self.callback_frames = actual.freq.map_or(0, |hz| callback_frames(hz, frames));

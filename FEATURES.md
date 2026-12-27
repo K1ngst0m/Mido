@@ -131,6 +131,10 @@ These shared entry points serve the pinned ports. Validate each caller independe
 | 6 · [Shared subset](scripts/subset-font.py) and [Demonica subset][sj-subset] | Use [menu_font](scripts/menu_font.py) for source validation, coverage and weight 550 subsetting. | Keep each alphabet, existing font subtraction, font naming and license output. Test without installed CJK fonts. |
 | 7 · [Dagda projection][da-proj] and [Masakado projection][ma-proj] | Use [camera::projection](src/camera.rs) for aspect constants and plugin state. | Revision-specific hook addresses, matrix sites and movie exclusions stay local. Check updated Masakado as well as base. |
 
+### Startup and support
+
+[Session reports](src/support.rs) record bounded, local, structured milestones and an explicit terminal status. A missing end marker means an interrupted session, without identifying its cause. Use the desktop error dialog or `--logs`. The [profile picker](src/profile.rs) handles SDL selection and cancellation. The [content adapter](adapters/content.rs) preserves local path selections separately from portable settings. Only titles with matching file formats include it. Never infer successful mounting from preparation.
+
 ### Stateful extractions
 
 | Feature and source | Shared work | Keep and verify in each game |

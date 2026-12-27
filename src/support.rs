@@ -1,0 +1,230 @@
+//! Small, local startup reports. Record only known fields. Never serialize argv,
+//! dynamic error messages, game data, or file paths supplied by the caller.
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+static REPORT: OnceLock<Mutex<(File, usize)>> = OnceLock::new();
+const LIMIT: usize = 32 * 1024;
+
+fn root(game: &str) -> Option<PathBuf> {
+    Some(
+        crate::profile::data_root()?
+            .join("Mido")
+            .join("reports")
+            .join(game),
+    )
+}
+fn start(dir: &Path) -> Option<PathBuf> {
+    fs::create_dir_all(dir).ok()?;
+    let mut logs = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.starts_with("session-") && s.ends_with(".log"))
+        })
+        .collect::<Vec<_>>();
+    logs.sort();
+    for p in logs.iter().take(logs.len().saturating_sub(9)) {
+        let _ = fs::remove_file(p);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let p = dir.join(format!("session-{now}-{}.log", std::process::id()));
+    let f = File::create_new(&p).ok()?;
+    REPORT.set(Mutex::new((f, 0))).ok()?;
+    Some(p)
+}
+fn append(text: &str, terminal: bool) {
+    if let Some(mut guard) = REPORT.get().and_then(|m| m.try_lock().ok()) {
+        let (f, len) = &mut *guard;
+        if *len + text.len() + 1 <= if terminal { LIMIT } else { LIMIT - 4096 } {
+            let _ = writeln!(f, "{text}");
+            *len += text.len() + 1;
+        }
+    }
+}
+pub fn tick(frame: u64) {
+    append(&format!("tick={frame}"), false);
+}
+pub fn stage(name: &'static str) {
+    append(name, false)
+}
+pub fn content(kind: &'static str, version: u32, count: usize) {
+    append(&format!("{kind} version={version} contents={count}"), false)
+}
+pub fn backend(kind: &'static str, name: &str) {
+    if name.len() < 48
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        append(&format!("{kind}={name}"), false)
+    }
+}
+fn diagnosis(error: &str) -> &'static str {
+    let e = error.to_ascii_lowercase();
+    for (token, reason) in [
+        ("device_lost", "GPU device lost"),
+        ("device has been lost", "GPU device lost"),
+        ("out of memory", "out of memory"),
+        ("permission denied", "permission denied"),
+        ("os error 2)", "missing file"),
+        ("not found", "missing file"),
+        ("decrypt", "check decryption or region"),
+        ("incomplete", "incomplete file"),
+        ("revision", "unsupported revision"),
+        ("update", "update rejected"),
+        ("dlc", "DLC rejected"),
+        ("vulkan", "Vulkan error"),
+        ("audio", "audio error"),
+        ("argument", "argument error"),
+    ] {
+        if e.contains(token) {
+            return reason;
+        }
+    }
+    "unclassified error"
+}
+fn trace(text: &str) -> String {
+    // Only symbol names from numbered frames, never source paths.
+    text.lines()
+        .filter_map(|line| {
+            let (index, name) = line.trim().split_once(": ")?;
+            index.parse::<u32>().ok()?;
+            (!name.contains(['/', '\\']) && name.len() < 180).then_some(name)
+        })
+        .take(16)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn reveal(dir: &Path) {
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(dir).spawn();
+}
+fn dialog(game: &str, msg: &str, report: Option<&Path>) {
+    use sdl3::messagebox::*;
+    let Some(p) = report else {
+        let _ = show_simple_message_box(MessageBoxFlag::ERROR, game, msg, None);
+        return;
+    };
+    let buttons = ["Close", "Open logs", "Copy report"].map(|text| ButtonData {
+        flags: MessageBoxButtonFlag::empty(),
+        button_id: match text {
+            "Close" => 0,
+            "Open logs" => 1,
+            _ => 2,
+        },
+        text,
+    });
+    let body = format!("{msg}\n\nSupport report: {}", p.display());
+    match show_message_box(MessageBoxFlag::ERROR, &buttons, game, &body, None, None) {
+        Ok(ClickedButton::CustomButton(b)) if b.button_id == 1 => reveal(p.parent().unwrap()),
+        Ok(ClickedButton::CustomButton(b)) if b.button_id == 2 => {
+            if let (Ok(s), Ok(text)) = (sdl3::init(), fs::read_to_string(p)) {
+                if let Ok(video) = s.video() {
+                    let _ = video.clipboard().set_clipboard_text(&text);
+                }
+            }
+        }
+        Err(_) => {
+            let _ = show_simple_message_box(MessageBoxFlag::ERROR, game, &body, None);
+        }
+        _ => {}
+    }
+}
+fn interactive() -> bool {
+    !std::env::args_os().skip(1).any(|v| {
+        matches!(
+            v.to_string_lossy().split('=').next(),
+            Some(
+                "--headless"
+                    | "--prepare"
+                    | "--record"
+                    | "--verify"
+                    | "--backup"
+                    | "--restore"
+                    | "--list-backups"
+                    | "--frames"
+                    | "--install-mod"
+                    | "--replay"
+                    | "--raw-replay"
+                    | "--help"
+                    | "--dump"
+            )
+        )
+    })
+}
+pub fn run(game: &'static str, version: &str, f: impl FnOnce() -> crate::Result<()>) {
+    let dir = root(game);
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--logs")) {
+        if let Some(path) = dir {
+            let _ = fs::create_dir_all(&path);
+            reveal(&path);
+        }
+        return;
+    }
+    let display = interactive();
+    let report = dir.as_deref().and_then(start);
+    if report.is_some() {
+        let old = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |p| {
+            let mut entry = String::from("panic");
+            if let Some(loc) = p.location() {
+                let file = loc.file().rsplit(['/', '\\']).next().unwrap_or("");
+                entry.push_str(&format!(" {file}:{}", loc.line()));
+            }
+            entry.push('\n');
+            entry.push_str(&trace(
+                &std::backtrace::Backtrace::force_capture().to_string(),
+            ));
+            append(&entry, true);
+            old(p)
+        }));
+    }
+    append(
+        &format!(
+            "{game} {version} {} {} launcher={} steam={} appimage={} interactive={display}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            crate::profile::launcher().is_some(),
+            std::env::var_os("SteamAppId").is_some(),
+            std::env::var_os("APPIMAGE").is_some()
+        ),
+        false,
+    );
+    stage("parse options");
+    match f() {
+        Ok(()) => append("finished", true),
+        Err(e) => {
+            eprintln!("{game}: {e}");
+            append(&format!("failed: {}", diagnosis(&e.to_string())), true);
+            if display {
+                dialog(game, &e.to_string(), report.as_deref());
+            }
+            std::process::exit(1)
+        }
+    }
+}
+#[test]
+fn strips_dynamic_paths_and_messages() {
+    assert_eq!(
+        trace("0: foo::bar\n at /home/me/source.rs\n1: C:\\name"),
+        "foo::bar"
+    );
+    assert_eq!(diagnosis("DLC /home/player/private.cia"), "DLC rejected");
+}

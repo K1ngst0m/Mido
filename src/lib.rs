@@ -12,6 +12,7 @@ pub mod profile;
 pub mod saves;
 pub mod scene;
 pub mod sprites;
+pub mod support;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

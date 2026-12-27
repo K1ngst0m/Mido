@@ -53,10 +53,14 @@ fn numbered_archive_selection_mapping_and_reload() -> Result<()> {
     assert_eq!(p.counts.len(), 5);
     assert_eq!(p.counts[&Category::Fonts], 1);
     assert_eq!(p.counts[&Category::Models], 1);
-    assert_eq!(p.disabled, BTreeSet::from([Category::Backgrounds]));
+    let iva = TITLE == 0x0004_0000_0019_A200;
+    assert_eq!(p.disabled.contains(&Category::Backgrounds), iva);
     assert!(p.prewarm);
-    assert_eq!(p.selected(), 4);
-    assert_eq!(p.open_with(&data, None).unwrap().counts(), (4, 0));
+    assert_eq!(p.selected(), if iva { 4 } else { 5 });
+    assert_eq!(
+        p.open_with(&data, None).unwrap().counts(),
+        (p.selected(), 0)
+    );
     assert!(!root(&data)
         .join(&p.directory)
         .join("SMTIVAHD/mod.toml")
@@ -72,7 +76,7 @@ fn numbered_archive_selection_mapping_and_reload() -> Result<()> {
     assert!(loaded == next);
     assert_eq!(
         loaded.packs[0].open_with(&data, None).unwrap().counts().0,
-        2
+        if iva { 2 } else { 3 }
     );
     let mut restored = loaded.packs[0].clone();
     restored.recommended();
@@ -330,7 +334,10 @@ fn distinguish_both_incomplete_hd_exports_from_custom_fonts() -> Result<()> {
             .into_iter()
             .zip(counts)
             .collect();
-        assert_eq!(pack.incomplete_hd(), incomplete);
+        assert_eq!(
+            pack.incomplete_hd(),
+            incomplete && TITLE == 0x0004_0000_0019_A200
+        );
     }
     Ok(())
 }

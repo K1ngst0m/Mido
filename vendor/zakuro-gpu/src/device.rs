@@ -37,6 +37,13 @@ impl SharedDevice {
         let _ = unsafe { self.device.queue_wait_idle(self.queue) };
     }
 
+    /// Numeric identifiers only, suitable for local support reports.
+    pub fn adapter_ids(&self) -> (u32, u32, u32) {
+        // SAFETY: This instance owns the selected physical device.
+        let p = unsafe { self.instance.get_physical_device_properties(self.physical) };
+        (p.vendor_id, p.device_id, p.driver_version)
+    }
+
     pub fn presentation_handles(&self) -> (u64, u64, u64, u32) {
         (self.instance.handle().as_raw(), self.physical.as_raw(), self.device.handle().as_raw(), self.family)
     }

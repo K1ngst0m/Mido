@@ -74,7 +74,8 @@ impl Entry {
         use Category::*;
         let counts = [Demons, Portraits, Backgrounds, Models, Fonts, Interface]
             .map(|k| self.counts.get(&k).copied().unwrap_or(0));
-        self.counts.len() == 6
+        TITLE == 0x0004_0000_0019_A200
+            && self.counts.len() == 6
             && matches!(
                 counts,
                 [302, 201, 131, 4, 7, 112] | [297, 208, 126, 4, 7, 115]
@@ -85,17 +86,18 @@ impl Entry {
         self.disabled.clear();
         // A renamed copy of the tested distribution can still be recognized.
         // Other packs should retain all categories, including their fonts.
-        let hd = self.name.eq_ignore_ascii_case("SMTIVAHD")
-            || [
-                (Demons, 599),
-                (Portraits, 409),
-                (Backgrounds, 257),
-                (Models, 8),
-                (Fonts, 14),
-                (Interface, 227),
-            ]
-            .iter()
-            .all(|(k, n)| self.counts.get(k) == Some(n));
+        let hd = TITLE == 0x0004_0000_0019_A200
+            && (self.name.eq_ignore_ascii_case("SMTIVAHD")
+                || [
+                    (Demons, 599),
+                    (Portraits, 409),
+                    (Backgrounds, 257),
+                    (Models, 8),
+                    (Fonts, 14),
+                    (Interface, 227),
+                ]
+                .iter()
+                .all(|(k, n)| self.counts.get(k) == Some(n)));
         if hd && self.counts.contains_key(&Backgrounds) {
             self.disabled.insert(Backgrounds);
         }

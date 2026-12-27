@@ -46,3 +46,48 @@ pub fn wrong_input(key: &str, err: impl std::fmt::Display) {
         err.to_string().replace(['\n', '\r'], " ")
     );
 }
+
+pub fn pick_file(
+    window: Option<&sdl3::video::Window>,
+    all: &str,
+    events: &mut sdl3::EventPump,
+    name: &str,
+    pattern: &str,
+) -> crate::Result<Option<PathBuf>> {
+    use sdl3::dialog::{show_open_file_dialog, DialogError, DialogFileFilter};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (tx, rx) = channel();
+    let callback: sdl3::dialog::DialogCallback = Box::new(move |result, _| {
+        let _ = tx.send(match result {
+            Ok(paths) => Ok(paths.into_iter().find(|p| !p.as_os_str().is_empty())),
+            Err(DialogError::Canceled) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        });
+    });
+    if pattern.is_empty() {
+        sdl3::dialog::show_open_folder_dialog(None::<PathBuf>, false, window, callback);
+    } else {
+        show_open_file_dialog(
+            &[
+                DialogFileFilter { name, pattern },
+                DialogFileFilter {
+                    name: all,
+                    pattern: "*",
+                },
+            ],
+            None::<PathBuf>,
+            false,
+            window,
+            callback,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    loop {
+        events.pump_events();
+        match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+            Ok(result) => return Ok(result?),
+            Err(RecvTimeoutError::Disconnected) => return Err("File picker disconnected".into()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
