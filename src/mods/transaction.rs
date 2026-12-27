@@ -312,6 +312,13 @@ impl Batch {
         Ok(())
     }
 
+    /// Publish the final launcher receipt in the same transaction as the
+    /// selected packages, optional add-ons and preferences.
+    pub fn receipt(&mut self, fields: serde_json::Value) -> Result<()> {
+        let marker = stage_text(&self.root, &serde_json::to_string(&fields)?)?;
+        self.publish(&self.root.join("setup.json"), marker)
+    }
+
     pub fn publish(&mut self, path: &Path, new: NamedTempFile) -> Result<()> {
         let name = relative(&self.root, path)?;
         let digest = hash(new.path())?.ok_or("Missing staged file")?;
@@ -552,4 +559,14 @@ mod tests {
         assert_eq!(fs::read(&save)?, b"save");
         Ok(())
     }
+}
+
+/// Keep temporary files on the destination filesystem for atomic rename.
+pub fn stage_text(data: &Path, contents: &str) -> Result<NamedTempFile> {
+    use std::io::Write;
+    fs::create_dir_all(data)?;
+    let mut tmp = NamedTempFile::new_in(data)?;
+    tmp.write_all(contents.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
 }

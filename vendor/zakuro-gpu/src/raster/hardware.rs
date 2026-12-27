@@ -5076,7 +5076,8 @@ impl Hardware {
         if !self.direct {
             self.capture(target)?;
         }
-        if self.direct && self.display.composed && !self.display.playing {
+        let eligible = !self.display.top_only || matches!(t.copy, (240, 400) | (400, 240));
+        if self.direct && self.display.composed && eligible && !self.display.playing {
             self.surfaces[target].pending_screen = Some((self.batch, twinned));
             self.surfaces[target].extra_batch = extra.then_some((self.batch, self.third));
         } else {

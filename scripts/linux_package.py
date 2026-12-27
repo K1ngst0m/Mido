@@ -1,4 +1,4 @@
-"""Linux archive conventions shared by the two game packagers."""
+"""Linux archive conventions shared by the game packagers."""
 import platform
 import shutil
 import subprocess
@@ -28,8 +28,14 @@ def strip_debug(exe, arm64):
         subprocess.run([strip, "--strip-debug", exe], check=True)
 
 
+def archive_member(info):
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
 def archive(out, tree):
     path = out / (tree.name + ".tar.gz")
     with tarfile.open(path, "w:gz") as tar:
-        tar.add(tree, arcname=tree.name)
+        tar.add(tree, arcname=tree.name, filter=archive_member)
     return path

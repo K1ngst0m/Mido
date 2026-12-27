@@ -963,7 +963,15 @@ impl Gpu {
     #[cfg(feature = "vulkan")]
     pub fn compose_transfers(&mut self) {
         if let Some(hardware) = self.resources.hardware.as_mut() {
-            hardware.compose_transfers();
+            hardware.compose_transfers(false);
+        }
+    }
+
+    /// Keep eager bottom LCDs for compositors that inspect touch artwork.
+    #[cfg(feature = "vulkan")]
+    pub fn compose_top_transfers(&mut self) {
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.compose_transfers(true);
         }
     }
 

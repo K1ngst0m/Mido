@@ -53,6 +53,16 @@ class Bench(unittest.TestCase):
         (folder/"power.tsv").write_text("unix_us\tapu_uW\n0\t6000000\n120000\t6000000\n")
         return folder
 
+    def test_sj_counts_extra_presentations_and_rejects_truncation(self):
+        tsv = self.args.before[0] / "mido.tsv"
+        stats = bench.sj_stats(tsv, 5, 1, 5)
+        self.assertEqual(stats["intervals"], 4)
+        self.assertEqual(stats["refills"], 1)
+        with self.assertRaisesRegex(ValueError, "presentation count"):
+            bench.sj_stats(tsv, 5, 1, 6)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            bench.sj_stats(tsv, 6, 1, 5)
+
     def test_present_intervals_and_queue_events(self):
         report = bench.compare(self.args)
         stats = report["stats"]["iv/native/selected/after"]

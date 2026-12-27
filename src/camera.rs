@@ -538,3 +538,19 @@ mod tests {
         }
     }
 }
+
+/// The IV titles route the requested top-screen aspect through slot zero.
+/// Each game decides which matrix and culling passes may consume it.
+pub mod projection {
+    use zakuro_aot::PluginState;
+    pub const BASE: f32 = 400. / 240.;
+    pub const TALL: f32 = 16. / 10.;
+    pub const WIDE: f32 = 16. / 9.;
+    pub const ULTRA: f32 = 21. / 9.;
+    pub fn state(aspect: f32) -> PluginState {
+        PluginState([u64::from(aspect.to_bits()), 0, 0, 0])
+    }
+    pub fn matches_top(aspect: f32) -> bool {
+        (aspect - BASE).abs() < 0.001
+    }
+}

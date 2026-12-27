@@ -1,0 +1,48 @@
+//! Host data discovery and the launcher wire format. Each game chooses
+//! its own campaign directory, migration policy and preference schema.
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+fn path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+pub fn launcher() -> Option<PathBuf> {
+    path("RECOMPLAUNCHER_DATA")
+}
+pub fn data_root() -> Option<PathBuf> {
+    if cfg!(windows) {
+        path("APPDATA").or_else(|| path("LOCALAPPDATA"))
+    } else if cfg!(target_os = "macos") {
+        path("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        path("XDG_DATA_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| path("HOME").map(|home| home.join(".local/share")))
+    }
+}
+
+pub fn read_settings<T: Default + std::str::FromStr>(data: &Path) -> crate::Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    let file = data.join("settings.toml");
+    match std::fs::read_to_string(&file) {
+        Ok(s) => s
+            .parse()
+            .map_err(|e| format!("{}: {e}", file.display()).into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// One protocol record per error, even for a multi-line parser diagnostic.
+pub fn wrong_input(key: &str, err: impl std::fmt::Display) {
+    println!(
+        "wrong-input {key} {}",
+        err.to_string().replace(['\n', '\r'], " ")
+    );
+}

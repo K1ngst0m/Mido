@@ -1,13 +1,6 @@
 use mido::mods::browser::{Browser, Pick};
-use std::{
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    thread,
-};
-
+use std::path::PathBuf;
+use textures::ImportJob as Job;
 const PAGE_SIZE: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Screen {
@@ -38,24 +31,9 @@ pub struct Manager {
     count: usize,
 }
 
-struct Job {
-    name: String,
-    progress: Arc<AtomicUsize>,
-    handle: thread::JoinHandle<std::result::Result<Staged, String>>,
-}
-impl Drop for Manager {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
 impl Manager {
     fn cancel(&mut self) {
-        if let Some(job) = self.job.take() {
-            // A read on removable or network storage may still be blocked.
-            // Only poll_textures can accept the result. The detached worker
-            // owns a leased staging directory and drops it on completion.
-            job.progress.store(usize::MAX, Ordering::Relaxed);
-        }
+        self.job = None;
     }
     fn reset(&mut self) {
         self.confirmed_hd = false;
@@ -388,46 +366,30 @@ impl Menu {
         if !self.can_manage_packs() || self.textures.job.is_some() {
             return;
         }
-        let data = self.data.clone();
-        let progress = Arc::new(AtomicUsize::new(0));
-        let name = source
-            .file_name()
-            .unwrap_or_else(|| source.as_os_str())
-            .to_string_lossy()
-            .into_owned();
-        let signal = Arc::clone(&progress);
-        let handle = thread::spawn(move || {
-            textures::stage(&data, &source, |n| {
-                signal.fetch_max(n, Ordering::Relaxed) != usize::MAX
-            })
-            .map_err(|e| e.to_string())
-        });
+        self.textures.job = match Job::start(self.data.clone(), source) {
+            Ok(job) => Some(job),
+            Err(e) => {
+                self.notice = format!("{}: {e}", t::PACK_ERROR);
+                return;
+            }
+        };
         self.notice.clear();
         self.textures.count = 0;
-        self.textures.job = Some(Job {
-            name,
-            progress,
-            handle,
-        });
         self.texture_page(Screen::Reading, 0);
     }
     pub fn poll_textures(&mut self) {
         let tx = &mut self.textures;
-        let Some(job) = tx.job.as_ref() else { return };
-        if !job.handle.is_finished() {
-            let count = job.progress.load(Ordering::Relaxed);
+        let Some(job) = tx.job.as_mut() else { return };
+        let Some(result) = job.poll() else {
+            let count = job.count();
             if count != tx.count {
                 tx.count = count;
                 self.touch()
             }
             return;
-        }
-        let job = tx.job.take().unwrap();
-        match job
-            .handle
-            .join()
-            .unwrap_or_else(|_| Err("Texture reader stopped".into()))
-        {
+        };
+        tx.job = None;
+        match result {
             Err(e) => {
                 self.texture_page(Screen::Source, 0);
                 log::warn!("Texture import: {e}");
@@ -634,22 +596,17 @@ mod import_progress_tests {
     fn cancellation_does_not_wait_for_the_storage_device() {
         let (release, blocked) = std::sync::mpsc::channel();
         let (done, result) = std::sync::mpsc::channel();
-        let progress = Arc::new(AtomicUsize::new(12));
-        let signal = progress.clone();
-        let handle = thread::spawn(move || {
-            let released = blocked
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_ok();
-            done.send(released && signal.load(Ordering::Relaxed) == usize::MAX)
-                .unwrap();
-            Err("Cancelled".into())
-        });
         let mut manager = Manager::default();
-        manager.job = Some(Job {
-            name: "test.zip".into(),
-            progress,
-            handle,
-        });
+        manager.job = Some(
+            Job::spawn("test.zip".into(), move |update| {
+                let released = blocked
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok();
+                done.send(released && !update(12)).unwrap();
+                Err("Cancelled".into())
+            })
+            .unwrap(),
+        );
         manager.count = 12;
         assert_eq!(
             manager.summary(Screen::Reading),

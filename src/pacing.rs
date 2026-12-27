@@ -376,6 +376,59 @@ pub fn prefer_ramp() -> bool {
 }
 
 impl Cadence {
+    /// Read the renderer immediately after present. A positive phase
+    /// adjustment can spend at most the caller's spare audio reserve.
+    #[cfg(target_os = "linux")]
+    pub fn align_submit(
+        &mut self,
+        canvas: &WindowCanvas,
+        deadline: &mut Instant,
+        startup: bool,
+        spare: Duration,
+    ) {
+        if self.scanout.target_us <= 0 {
+            return;
+        }
+        // SAFETY: SDL updates the live renderer on this same thread.
+        let lag = unsafe {
+            sdl3::sys::properties::SDL_GetNumberProperty(
+                sdl3::sys::render::SDL_GetRendererProperties(canvas.raw()),
+                c"dagda.present_us".as_ptr(),
+                0,
+            )
+        };
+        let mut aligned = *deadline;
+        self.scanout.align(&mut aligned, lag, startup);
+        if aligned <= *deadline || startup || aligned - *deadline <= spare {
+            *deadline = aligned
+        }
+    }
+
+    /// A fence stall can happen before SDL_RenderPresent. Avoid queuing
+    /// stale input after either sort of stall. Leave sustained overload on
+    /// its own clock.
+    pub fn fifo_deadline(
+        &mut self,
+        playback: &Playback,
+        due: Instant,
+        started: Instant,
+        submit: Instant,
+        done: Instant,
+    ) -> Instant {
+        let since = if playback.work < STEP * 19 / 20 {
+            started.max(due)
+        } else {
+            submit
+        };
+        let deadline = after_present(due, since, done, prebuffer_surplus(playback.reserve));
+        if done.saturating_duration_since(since) >= STEP * 2 {
+            self.recovery = done
+                .saturating_duration_since(deadline + STEP / 2)
+                .min(STEP * 2);
+        }
+        deadline
+    }
+
     pub fn new(hz: f32) -> Self {
         let period = Duration::from_secs_f64(1. / f64::from(hz)).min(STEP);
         Self {
@@ -872,4 +925,12 @@ mod tests {
         p.low = true;
         assert!(!p.draw(STEP / 2, false));
     }
+}
+
+/// One phase per guest tick, including required captures. The title decides
+/// whether to carry an overdue picture and how to drain boosted audio.
+pub fn fast_picture(phase: &mut u8, tenths: u8) -> bool {
+    let due = *phase < 10;
+    *phase = ((*phase as u16 + 10) % u16::from(tenths.max(10))) as u8;
+    due
 }

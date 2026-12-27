@@ -8,6 +8,7 @@ pub(super) struct Display {
     pub(super) reduced: Option<Buffer>,
     pub(super) playing: bool,
     pub(super) composed: bool,
+    pub(super) top_only: bool,
     // Match the image the LCD actually selects. A later transfer can be
     // in flight by then, even to another surface for the same screen.
     pub(super) movies: VecDeque<(vk::ImageView, u64, Buffer)>,
@@ -31,8 +32,9 @@ fn movie_bytes(w: u32, h: u32) -> u64 {
 }
 
 impl Hardware {
-    pub(crate) fn compose_transfers(&mut self) {
+    pub(crate) fn compose_transfers(&mut self, top_only: bool) {
         self.display.composed = true;
+        self.display.top_only = top_only;
     }
 
     pub(crate) fn movie_playback(&mut self, active: bool) {
