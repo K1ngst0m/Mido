@@ -553,6 +553,25 @@ impl Gpu {
         memory.read(output_base, &mut output);
 
         let trace_pixels = std::env::var("ZAKURO_TRACE_PIXELS").is_ok();
+        // The first LCD buffers can be solid while there is no rendered
+        // surface for the hardware transfer yet. Only whole tiles guarantee
+        // that every input pixel is backed, and a partial copy must leave
+        // the other output pixels intact.
+        if !trace_pixels
+            && !input_linear
+            && !output_tiled
+            && (scale_x, scale_y) == (1, 1)
+            && (input_width, input_height) == (output_width, output_height)
+            && whole_tiles
+            && pattern::repeated_pixel(&input, input_bpp)
+        {
+            let mut value = [0; 4];
+            output_format.encode(input_format.decode(&input), &mut value[..output_bpp]);
+            pattern::fill(&mut output, &value[..output_bpp]);
+            memory.write(output_base, &output);
+            self.transfers += 1;
+            return;
+        }
         let mut distinct = std::collections::HashSet::new();
 
         // the input's rows get read from the first, a flip writes them from the output's last row up
@@ -2690,6 +2709,35 @@ mod tests {
                 assert_eq!(bits >> (byte * 8) & 0xFF, if mask & (1 << byte) != 0 { 0xFF } else { 0 }, "mask {mask:X}");
             }
         }
+    }
+
+    #[test]
+    fn first_lcd_transfer_preserves_one_different_texel_and_partial_rows() {
+        let mut memory = FlatMemory(vec![0xCC; 0x600]);
+        let mut gpu = Gpu::new();
+        let size = 16 | (8 << 16);
+        let color = [19, 0, 251, 219];
+        for pixel in memory.0[0x100..0x300].chunks_exact_mut(4) {
+            ColorFormat::Rgba8.encode(color, pixel);
+        }
+        let mut expected = [0u8; 3];
+        ColorFormat::Rgb8.encode(color, &mut expected);
+        gpu.display_transfer(&mut memory, 0x100, 0x300, size, size, 1 << 12);
+        assert_eq!(&memory.0[0x300..0x480], expected.repeat(128));
+        // A wider destination has a gap after each copied row.
+        memory.0[0x300..].fill(0xCC);
+        gpu.display_transfer(&mut memory, 0x100, 0x300, size, 24 | (8 << 16), 1 << 12);
+        for row in memory.0[0x300..0x540].chunks_exact(72) {
+            assert_eq!(&row[..48], expected.repeat(16));
+            assert_eq!(&row[48..], &[0xCC; 24]);
+        }
+        // The last alpha value differs. A flipped RGBA transfer must place
+        // this pixel at the right end of the first output row.
+        memory.0[0x2FC] ^= 1;
+        gpu.display_transfer(&mut memory, 0x100, 0x300, size, size, 1);
+        assert_eq!(&memory.0[0x33C..0x340], &memory.0[0x2FC..0x300]);
+        assert_eq!(&memory.0[0x340..0x500], memory.0[0x100..0x104].repeat(112));
+        assert_eq!(gpu.transfers, 3);
     }
 
     #[test]

@@ -208,21 +208,7 @@ impl Hardware {
 mod tests {
     use super::*;
 
-    struct Vram(Vec<u8>);
-
-    impl GpuMemory for Vram {
-        fn read(&mut self, at: u32, out: &mut [u8]) {
-            out.copy_from_slice(self.slice(at, out.len()).unwrap());
-        }
-
-        fn write(&mut self, at: u32, data: &[u8]) {
-            self.0[at as usize..][..data.len()].copy_from_slice(data);
-        }
-
-        fn slice(&mut self, at: u32, len: usize) -> Option<&[u8]> {
-            self.0.get(at as usize..)?.get(..len)
-        }
-    }
+    use super::super::tests::Vram;
 
     fn half(n: u32) -> Transfer {
         Transfer {

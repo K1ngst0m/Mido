@@ -3090,6 +3090,41 @@ impl Hardware {
     }
 
     /// copies a guest buffer's bytes into its surface
+    fn clear_solid(&mut self, image: vk::Image, kind: Kind, pixel: &[u8]) {
+        // safe bc we're recording, outside rendering, on an image in the general layout that allows transfers into it
+        unsafe {
+            match kind {
+                Kind::Color(format) => {
+                    let rgba = format.decode(pixel);
+                    let color = vk::ClearColorValue { float32: rgba.map(|c| c as f32 / 255.0) };
+                    let range = [vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1)];
+                    self.unfenced = true;
+                    self.device.cmd_clear_color_image(self.commands, image, vk::ImageLayout::GENERAL, &color, &range);
+                }
+                Kind::Depth(sample) => {
+                    let (depth, stencil) = match sample {
+                        2 => {
+                            let d16 = u16::from_le_bytes([pixel[0], pixel[1]]) as u64;
+                            (((d16 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)
+                        }
+                        3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
+                        _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
+                    };
+                    let value = vk::ClearDepthStencilValue { depth: float_depth(depth), stencil };
+                    let range = [vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+                        .level_count(1)
+                        .layer_count(1)];
+                    self.unfenced = true;
+                    self.device.cmd_clear_depth_stencil_image(self.commands, image, vk::ImageLayout::GENERAL, &value, &range);
+                }
+            }
+        }
+    }
+
     fn upload(&mut self, index: usize, bytes: &[u8], skip: u32) -> Result<(), String> {
         self.end_rendering();
         // what drew into or cleared the surface's image in this batch comes first, the copy can go straight into the image it draws in
@@ -3116,21 +3151,12 @@ impl Hardware {
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
                 .image_extent(extent)
         };
+        // All samples of a solid attachment have the same value at any
+        // scale. Clear the render image directly, bypassing both staging and
+        // the driver's first scaling blit. The native image is scratch.
+        let solid = skip == 0 && crate::pattern::repeated_pixel(bytes, kind.bytes() as usize);
         match kind {
-            Kind::Color(format) if repeated_pixel(bytes, format.bytes_per_pixel()) => {
-                // New render targets can already have a solid initial value.
-                // Verify the full buffer, including alpha and row padding.
-                let rgba = format.decode(bytes);
-                let color = vk::ClearColorValue { float32: rgba.map(|c| c as f32 / 255.0) };
-                let range = [vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1)];
-                self.unfenced = true;
-                // As for a normal upload, the image is a transfer destination
-                // in GENERAL and the barrier above orders prior attachment writes.
-                unsafe { self.device.cmd_clear_color_image(self.commands, image, vk::ImageLayout::GENERAL, &color, &range) };
-            }
+            _ if solid => self.clear_solid(self.surfaces[index].image.image, kind, bytes),
             Kind::Color(format) => {
                 debug_assert!(skip == 0 || (skip < width && tiled && (width | height | skip) & 7 == 0));
                 let pitch = width - skip;
@@ -3223,7 +3249,7 @@ impl Hardware {
                 }
             }
         }
-        if self.scale > 1 {
+        if self.scale > 1 && !solid {
             self.barrier();
             self.blit(index, true, skip);
         }
@@ -3728,38 +3754,7 @@ impl Hardware {
             // The attachment store may still be in flight when a fill
             // immediately reuses the same image as a transfer destination.
             self.barrier();
-            // safe bc we're recording, outside rendering, on an image in the general layout that allows transfers into it
-            unsafe {
-                match kind {
-                    Kind::Color(format) => {
-                        let rgba = format.decode(&pixel);
-                        let color = vk::ClearColorValue { float32: rgba.map(|c| c as f32 / 255.0) };
-                        let range = [vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(1)
-                            .layer_count(1)];
-                        self.unfenced = true;
-                        self.device.cmd_clear_color_image(self.commands, image, vk::ImageLayout::GENERAL, &color, &range);
-                    }
-                    Kind::Depth(sample) => {
-                        let (depth, stencil) = match sample {
-                            2 => {
-                                let d16 = u16::from_le_bytes([pixel[0], pixel[1]]) as u64;
-                                (((d16 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)
-                            }
-                            3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
-                            _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
-                        };
-                        let value = vk::ClearDepthStencilValue { depth: float_depth(depth), stencil };
-                        let range = [vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
-                            .level_count(1)
-                            .layer_count(1)];
-                        self.unfenced = true;
-                        self.device.cmd_clear_depth_stencil_image(self.commands, image, vk::ImageLayout::GENERAL, &value, &range);
-                    }
-                }
-            }
+            self.clear_solid(image, kind, &pixel);
             self.uploads = true;
             let surface = &mut self.surfaces[index];
             // the pixel stands in for the bytes instead of a copy of them, and is all of it in between too
@@ -6742,10 +6737,6 @@ fn logic_op(op: LogicOp) -> vk::LogicOp {
     }
 }
 
-fn repeated_pixel(bytes: &[u8], bpp: usize) -> bool {
-    bytes.len() >= bpp && bytes[bpp..] == bytes[..bytes.len() - bpp]
-}
-
 /// Expand only one row in cached memory, then stream it straight to
 /// the mapped upload buffer. Never read back a write-combined row.
 /// Conversion to a float happens once per guest texel, even at 4x.
@@ -7018,6 +7009,57 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) struct Vram(pub(super) Vec<u8>);
+
+    impl GpuMemory for Vram {
+        fn read(&mut self, at: u32, out: &mut [u8]) {
+            out.copy_from_slice(self.slice(at, out.len()).unwrap());
+        }
+
+        fn write(&mut self, at: u32, data: &[u8]) {
+            self.0[at as usize..][..data.len()].copy_from_slice(data);
+        }
+
+        fn slice(&mut self, at: u32, len: usize) -> Option<&[u8]> {
+            self.0.get(at as usize..)?.get(..len)
+        }
+    }
+
+    #[test]
+    fn solid_uploads_preserve_alpha_depth_and_stencil_at_every_scale() {
+        for scale in 1..=4 {
+            let Ok(mut gpu) = Hardware::new() else { return };
+            gpu.set_scale(scale);
+            let mut mem = Vram(vec![0; 0x4000]);
+            for (slot, (kind, pixel)) in [
+                (Kind::Color(ColorFormat::Rgba8), [37, 0, 222, 121]),
+                (Kind::Color(ColorFormat::Rgb565), [23, 208, 0, 0]),
+                (Kind::Color(ColorFormat::Rgb8), [67, 42, 12, 0]),
+                (Kind::Depth(2), [63, 165, 0, 0]),
+                (Kind::Depth(3), [23, 79, 240, 0]),
+                (Kind::Depth(4), [0, 0, 0, 131]),
+                (Kind::Depth(4), [255, 255, 255, 73]),
+            ].into_iter().enumerate() {
+                let addr = slot * 1024;
+                let mut expected = pixel[..kind.bytes() as usize].repeat(16 * 16);
+                // The final byte can be stencil or colour. Even a single
+                // difference must force the regular upload.
+                for change in [0, 1, 1] {
+                    *expected.last_mut().unwrap() ^= change;
+                    gpu.begin().unwrap();
+                    let index = gpu.surface(&mut mem, addr as u32, (16, 16), kind, true, SurfaceRead::All).unwrap();
+                    gpu.upload(index, &expected, 0).unwrap();
+                    gpu.surfaces[index].changed();
+                    gpu.flush(&mut mem).unwrap();
+                    let got = &mem.0[addr..][..expected.len()];
+                    if let Some(i) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+                        panic!("scale {scale}, {kind:?}, byte {i}: got {} expected {}", got[i], expected[i]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn replacement_sources_are_independent_before_and_after_upload() {
