@@ -146,6 +146,40 @@ struct Gap {
     supplied: u64,
     missed: u64,
 }
+// The playback queue and the outage limit have different purposes. Never
+// enqueue this reserve ahead of demand. Fade a held sound over a long scene
+// transition, then stop even if the game thread is completely blocked.
+const END: usize = (AUDIO_SAMPLE_RATE * 0.6) as usize;
+impl Gap {
+    fn ready(&self) -> bool {
+        !self.tail.is_empty() && self.used < END
+    }
+    fn chunk<'a>(&'a self, temp: &'a mut [Stereo; 480]) -> &'a [Stereo] {
+        if self.used + self.tail.len() <= MAX_BUFFER {
+            return &self.tail;
+        }
+        let span = (END - MAX_BUFFER) as i32;
+        for (i, frame) in self.tail.iter().enumerate() {
+            let left = END.saturating_sub(self.used + i).min(span as usize) as i32;
+            temp[i] = frame.map(|v| (v as i32 * left / span) as i16);
+        }
+        &temp[..self.tail.len()]
+    }
+}
+#[test]
+fn long_scene_transition_decays_and_a_hang_stops() {
+    let mut gap = Gap {
+        tail: vec![[16384, -16384]; 192],
+        ..Default::default()
+    };
+    let mut temp = [[0; 2]; 480];
+    assert_eq!(gap.chunk(&mut temp)[0], [16384, -16384]);
+    gap.used = (AUDIO_SAMPLE_RATE * 0.5) as usize;
+    let [l, r] = gap.chunk(&mut temp)[0];
+    assert!(gap.ready() && l > 0 && l < 4096 && r == -l);
+    gap.used = END;
+    assert!(!gap.ready());
+}
 impl Output {
     pub(super) fn new(stream: sdl3::audio::AudioStreamOwner) -> Self {
         Self {
@@ -186,11 +220,9 @@ impl Output {
         Ok(())
     }
     pub(super) fn covered(&self) -> bool {
-        self.gap.get().is_some_and(|state| {
-            state
-                .lock()
-                .is_ok_and(|s| !s.tail.is_empty() && s.used < MAX_BUFFER)
-        })
+        self.gap
+            .get()
+            .is_some_and(|state| state.lock().is_ok_and(|s| s.ready()))
     }
 }
 impl Drop for Output {
@@ -224,10 +256,12 @@ unsafe extern "C" fn bridge(
     }
     let mut need = missing as usize;
     // Never loop indefinitely across a pause or a hung game.
-    while need > 0 && s.used < MAX_BUFFER {
-        let bytes = std::mem::size_of_val(s.tail.as_slice());
+    let mut temp = [[0; 2]; 480];
+    while need > 0 && s.ready() {
+        let pcm = s.chunk(&mut temp);
+        let bytes = std::mem::size_of_val(pcm);
         if !unsafe {
-            sdl3::sys::audio::SDL_PutAudioStreamData(stream, s.tail.as_ptr().cast(), bytes as i32)
+            sdl3::sys::audio::SDL_PutAudioStreamData(stream, pcm.as_ptr().cast(), bytes as i32)
         } {
             break;
         }
