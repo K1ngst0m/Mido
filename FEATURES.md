@@ -55,6 +55,8 @@ A leading `+` also requests a translated mesh variant through `Gpu::prewarm_mesh
 
 Calling `compose_transfers` prepares the standard display pipelines ahead of the first paced frame. With both screens composed on a hybrid renderer, matching in-place RGB565 bloom transfers can [stay on the GPU](vendor/zakuro-gpu/src/raster/hardware/halve.rs). The regular path handles different layouts, stale surfaces and unrecognized overlaps. Verify the entire guest allocation including padding, plus real and interpolated light effects.
 
+With `compose_top_transfers`, the [lower LCD readback](vendor/zakuro-gpu/src/raster/hardware/display.rs) can run in the transfer batch at 1–4× scale. This path learns which full-size 320×240 views the host actually reads. The native and interpolated views count separately. Crops and queue misses keep the synchronous path. Verify a moving lower panel and a repeated still on the same input, including the frame that changes which buffer is visible.
+
 Compare identical new and warm cache runs on the target device with the normal shader mode restored. Check the transition separately from steady play. Include both display layer configurations, a changed effect, input, audio reserve and saved data. Keep profiles in the consumer so titles can select their own scenes and update their hints independently.
 
 ## Content, language and saves

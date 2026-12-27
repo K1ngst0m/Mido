@@ -6811,6 +6811,82 @@ mod tests {
 
     #[cfg(feature = "vulkan")]
     #[test]
+    fn observed_lower_views_follow_the_transfer_without_another_submission() {
+        use crate::format::ColorFormat::Rgba8;
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        let scale = hardware.set_scale(2) as usize;
+        hardware.compose_transfers(true);
+        hardware.set_twins(true);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_WIDTH] = float24(120.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(160.0);
+        registers[REG_DEPTH_BUFFER_ADDRESS] = 0x8_0000 >> 3;
+        registers[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (319 << 12) | 1 << 24;
+        let mut memory = ConsoleMemory::default();
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: 0x10_0000,
+            input_width: 240,
+            output_width: 240,
+            output_height: 320,
+            copy: (240, 320),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: Rgba8,
+            output_format: Rgba8,
+        };
+        let mut previous: Option<(crate::ScreenRef, [u8; 4])> = None;
+        // Observe the two views on different frames. Alternate destinations
+        // and run well past the queue depth, including an intervening crop.
+        for i in 0..10 {
+            let output = transfer.output + (i % 2) * 0x6_0000;
+            let colors = if i % 4 < 2 { [BLUE, GREEN] } else { [GREEN, RED] };
+            for (pass, color) in [(Pass::Twinned, colors[0]), (Pass::Twin, colors[1])] {
+                resources.hardware.as_mut().unwrap().pass = pass;
+                rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, color));
+            }
+            let hardware = resources.hardware.as_mut().unwrap();
+            hardware.pass = Pass::Real;
+            assert!(hardware.display_transfer(&mut memory, &hardware::Transfer { output, ..transfer }).unwrap());
+            let screen = hardware.screen(output, (240, 320), 240, Rgba8, &[]).unwrap();
+            for twin in [false, true] {
+                if twin && i < 2 {
+                    continue;
+                }
+                let before = hardware.last_submission();
+                let (pixels, factor) = hardware.upright_view(screen, twin).unwrap();
+                assert_eq!(factor as usize, scale);
+                assert_eq!(pixels.len(), 320 * 240 * 4 * scale * scale);
+                let expected = colors[twin as usize].map(|c| (c * 255.) as u8);
+                assert!(pixels.chunks_exact(4).all(|px| px == expected), "frame {i}, twin {twin}");
+                assert_eq!(hardware.last_submission() == before, i >= if twin { 4 } else { 2 });
+            }
+            if let Some((last, expected)) = previous {
+                // The front LCD can still select the previous pair after
+                // the next display transfer has already been submitted.
+                let before = hardware.last_submission();
+                assert!(hardware.upright_view(last, true).unwrap().0.chunks_exact(4).all(|px| px == expected));
+                assert_eq!(hardware.last_submission(), before);
+            }
+            if i >= 4 {
+                previous = Some((screen, colors[1].map(|c| (c * 255.) as u8)));
+            }
+            if i == 6 {
+                let crop = crate::ScreenRef { rows: (7, 131), columns: 226, ..screen };
+                let before = hardware.last_submission();
+                let (pixels, _) = hardware.upright_view(crop, false).unwrap();
+                assert_eq!(pixels.len(), 131 * 226 * 4 * scale * scale);
+                assert_ne!(hardware.last_submission(), before);
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
     fn queued_movie_frames_keep_new_colors_and_subpixel_edges() {
         use crate::format::ColorFormat::Rgba8;
         let Ok(device) = hardware::own_device() else { return };

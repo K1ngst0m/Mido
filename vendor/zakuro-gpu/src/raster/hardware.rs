@@ -1016,6 +1016,8 @@ struct Upright {
     image: Image,
     /// Only speculate on a surface previously read by the movie presenter.
     playback_source: bool,
+    /// This particular LCD image was read by a host compositor.
+    sampled: bool,
     batch: u64,
     /// nothing changed the surface since
     current: bool,
@@ -5689,7 +5691,7 @@ impl Hardware {
             let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
             self.end_rendering();
             let image = self.image(width, height, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
-            let upright = Some(Upright { image, batch: 0, current: false, playback_source: false });
+            let upright = Some(Upright { image, batch: 0, current: false, playback_source: false, sampled: false });
             match twin {
                 true => self.surfaces[index].twin_upright = upright,
                 false => self.surfaces[index].upright = upright,
@@ -5735,6 +5737,18 @@ impl Hardware {
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        // A split presenter reads the lower LCD while the main scene
+        // stays on the GPU. Prepare only pictures it has actually requested,
+        // tracking the real and interpolated views independently.
+        if self.display.top_only && !self.display.playing && upright.sampled && surface.pending_screen.is_none()
+            && (surface.width, surface.height) == (240, 320) && self.scale <= 4
+        {
+            let (image, view) = (upright.image.image, upright.image.view);
+            if let Err(error) = self.queue_lower(image, view) {
+                log::debug!("skipping lower LCD readback: {error}");
+            }
+            return Ok(());
         }
         // Start the lossless movie check in the transfer batch. The
         // front buffer may not be selected until a later guest refresh.
@@ -5787,6 +5801,9 @@ impl Hardware {
         if movie && !twin {
             upright.playback_source = true;
         }
+        if self.display.top_only && !movie && crop && screen.rows == (0, 320) && screen.columns == 240 {
+            upright.sampled = true;
+        }
         let batch = upright.batch;
         let (image, view) = (upright.image.image, upright.image.view);
         // A landscape image stores the screen's buffer rows as columns.
@@ -5817,29 +5834,25 @@ impl Hardware {
                 return Ok((data, count));
             }
         }
-        self.reserve_output(u64::from(width * height * 4))?;
-        let dst = self.display.output.as_ref().unwrap().buffer;
-        self.begin()?;
-        self.end_rendering();
-        self.unfenced = true;
-        self.barrier();
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-            .image_offset(offset)
-            .image_extent(vk::Extent3D { width, height, depth: 1 });
-        let to_host = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-        // safe bc we're recording, outside rendering, into a buffer the image fits
-        unsafe {
-            self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, dst, &[region]);
-            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
-        }
-        self.submit()?;
-        self.wait()?;
-        let buffer = self.display.output.as_ref().unwrap();
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        let queued = if first == 0 && count == rows && columns == row_pixels {
+            self.display.lower.iter().rposition(|(id, submitted, buf)| *id == view && *submitted == batch && buf.size >= bytes)
+        } else {
+            None
+        };
+        let buffer = if let Some(i) = queued {
+            self.wait_for(batch)?;
+            &self.display.lower[i].2
+        } else {
+            self.reserve_output(bytes)?;
+            let dst = self.display.output.as_ref().unwrap().buffer;
+            self.begin()?;
+            self.end_rendering();
+            self.copy_upright(image, dst, offset, width, height);
+            self.submit()?;
+            self.wait()?;
+            self.display.output.as_ref().unwrap()
+        };
         // The fence has retired. The slice borrows the device exclusively
         // until the caller finishes sampling it, including any SDL upload.
         unsafe {
@@ -6640,7 +6653,7 @@ impl Drop for Hardware {
                 self.device.destroy_buffer(buffer.buffer, None);
                 self.device.free_memory(buffer.memory, None);
             }
-            for (_, _, buffer) in &self.display.movies {
+            for (_, _, buffer) in self.display.movies.iter().chain(&self.display.lower) {
                 self.destroy_buffer(buffer);
             }
             for buffer in [&self.display.ui, &self.display.output, &self.display.reduced].into_iter().flatten() {

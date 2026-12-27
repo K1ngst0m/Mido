@@ -12,6 +12,7 @@ pub(super) struct Display {
     // Match the image the LCD actually selects. A later transfer can be
     // in flight by then, even to another surface for the same screen.
     pub(super) movies: VecDeque<(vk::ImageView, u64, Buffer)>,
+    pub(super) lower: VecDeque<(vk::ImageView, u64, Buffer)>,
     pub(super) grid: Option<Compute>,
     pub(super) compose: Option<Compute>,
     // Image output with and without the material-aware display effects.
@@ -176,6 +177,49 @@ impl Hardware {
             }
             let flags = std::slice::from_raw_parts(out.mapped.add((w * h * 4) as usize), (gx * gy * 4) as usize);
             Ok(flags.iter().all(|&f| f == 0).then_some(index))
+        }
+    }
+
+    // Keep two pairs of transfers. Reading an older image, a crop or
+    // an unobserved view falls back to the regular synchronous download.
+    pub(super) fn queue_lower(&mut self, image: vk::Image, view: vk::ImageView) -> Result<(), String> {
+        let (w, h) = (320 * self.scale, 240 * self.scale);
+        let bytes = u64::from(w * h * 4);
+        if self.display.lower.len() < 4 {
+            let buf = self.buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+            self.display.lower.push_back((view, self.batch, buf));
+        } else {
+            // The barrier below orders the write after earlier copies. The
+            // host borrow ends before any subsequent recording can reuse it.
+            self.display.lower.rotate_left(1);
+            let entry = self.display.lower.back_mut().unwrap();
+            if entry.2.size < bytes {
+                return Ok(());
+            }
+            entry.0 = view;
+            entry.1 = self.batch;
+        }
+        let dst = self.display.lower.back().unwrap().2.buffer;
+        self.copy_upright(image, dst, vk::Offset3D::default(), w, h);
+        Ok(())
+    }
+
+    pub(super) fn copy_upright(&mut self, image: vk::Image, dst: vk::Buffer, offset: vk::Offset3D, width: u32, height: u32) {
+        self.unfenced = true;
+        self.barrier();
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_offset(offset)
+            .image_extent(vk::Extent3D { width, height, depth: 1 });
+        let to_host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // safe bc we're recording, outside rendering, into a buffer the image fits
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, dst, &[region]);
+            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
         }
     }
 
