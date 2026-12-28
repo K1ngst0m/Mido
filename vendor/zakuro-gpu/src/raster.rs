@@ -3239,17 +3239,6 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let tex_env = resources.tex_env.read(registers);
     // the lighting only matters to a draw whose combiners read it
     let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
-    let mut left = (viewport_x.round() as i32).max(0);
-    let mut right = viewport_right.min(buffer_width as i32);
-    let (mut bottom, mut top) = (bottom, top);
-    // GPUREG_SCISSORTEST: mode 3 keeps only what's inside, corners inclusive
-    if registers[0x65] & 3 == 3 {
-        let (from, to) = (registers[0x66], registers[0x67]);
-        left = left.max((from & 0x3ff) as i32);
-        bottom = bottom.max((from >> 16 & 0x3ff) as i32);
-        right = right.min((to & 0x3ff) as i32 + 1).max(left);
-        top = top.min((to >> 16 & 0x3ff) as i32 + 1).max(bottom);
-    }
     let state = DrawState {
         target: ColorTarget {
             addr: target_addr,
