@@ -1184,6 +1184,36 @@ const PARALLEL_VERTICES: usize = 512;
 /// the fewest vertices each thread takes at a time, whole batches of the shader's
 const PARALLEL_CHUNK: usize = 64;
 
+/// shades a sprite's corners: clip position, colour and first texture coords of each
+pub(crate) fn shade_sprite(registers: &[u32], unit: &ShaderUnit, vertices: &[[Vec4; 16]]) -> Vec<([f32; 4], [f32; 4], [f32; 2])> {
+    let count = ((registers[REG_VS_ATTRIBUTE_COUNT] & 0xF) + 1) as usize;
+    let inputs: Vec<_> = vertices
+        .iter()
+        .map(|attributes| map_inputs(registers, REG_VS_BLOCK, &attributes[..count]))
+        .collect();
+    let map = read_output_map(registers);
+    let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
+    shader::run_vertices(unit, &inputs)
+        .iter()
+        .map(|outputs| {
+            // the map counts the enabled output registers, not all of them
+            let value = |slot: Option<(usize, usize)>| match slot {
+                None => 1.,
+                Some((attribute, component)) => (0..shader::OUTPUT_REGISTERS)
+                    .filter(|r| mask == 0 || mask & (1 << r) != 0)
+                    .nth(attribute)
+                    .map_or(0., |register| outputs[register][component]),
+            };
+            let t0 = map.texcoords[0];
+            (
+                map.position.map(|slot| value(Some(slot))),
+                map.color.map(value),
+                [value(t0[0]), value(t0[1])],
+            )
+        })
+        .collect()
+}
+
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
     let mask = registers[REG_VS_OUTPUT_MASK];
     shade_with(inputs, |chunk| shader::run_vertices(unit, chunk).into_iter().map(|v| pack_outputs(&v, mask)).collect())
@@ -3190,12 +3220,23 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let tex_env = resources.tex_env.read(registers);
     // the lighting only matters to a draw whose combiners read it
     let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
+    let mut left = (viewport_x.round() as i32).max(0);
+    let mut right = viewport_right.min(buffer_width as i32);
+    let (mut bottom, mut top) = (bottom, top);
+    // GPUREG_SCISSORTEST: mode 3 keeps only what's inside, corners inclusive
+    if registers[0x65] & 3 == 3 {
+        let (from, to) = (registers[0x66], registers[0x67]);
+        left = left.max((from & 0x3ff) as i32);
+        bottom = bottom.max((from >> 16 & 0x3ff) as i32);
+        right = right.min((to & 0x3ff) as i32 + 1).max(left);
+        top = top.min((to >> 16 & 0x3ff) as i32 + 1).max(bottom);
+    }
     let state = DrawState {
         target: ColorTarget {
             addr: target_addr,
-            left: (viewport_x.round() as i32).max(0),
+            left,
             bottom,
-            right: viewport_right.min(buffer_width as i32),
+            right,
             top,
             buffer_width,
             buffer_height,
