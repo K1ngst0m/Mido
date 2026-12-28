@@ -142,9 +142,8 @@ impl Bundle {
 }
 
 pub(super) fn begin(game: &'static str, log: &Path) -> io::Result<()> {
-    let dir = log.parent().unwrap().join("diagnostics");
-    fs::create_dir_all(&dir)?;
     let mut b = Bundle::new(super::archive(log.parent().unwrap(), game, log));
+    fs::create_dir_all(b.path.parent().unwrap())?;
     b.event(&format!("options{}", flags(arguments())), false);
     b.facts.insert(
         "logical_cpus",

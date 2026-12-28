@@ -78,10 +78,16 @@ fn abnormal_startup_and_opening_can_recover_on_the_next_launch() {
 const LIMIT: usize = 32 * 1024;
 
 fn archive(dir: &Path, game: &str, log: &Path) -> PathBuf {
-    dir.join("diagnostics").join(format!(
-        "{game}-{}.zip",
-        log.file_stem().unwrap().to_string_lossy()
-    ))
+    // Launcher actions can only open folders in the game library. Keep
+    // bundles in that game's local data, separate from cloud saves.
+    crate::profile::launcher()
+        .as_deref()
+        .unwrap_or(dir)
+        .join("diagnostics")
+        .join(format!(
+            "{game}-{}.zip",
+            log.file_stem().unwrap().to_string_lossy()
+        ))
 }
 fn root(game: &str) -> Option<PathBuf> {
     Some(
@@ -133,7 +139,7 @@ fn start(dir: &Path, interactive: bool, game: &str) -> Option<PathBuf> {
                             if path.is_file() {
                                 eprintln!("Interrupted diagnostic ZIP: {}", path.display());
                                 if interactive {
-                                    reveal(&dir.join("diagnostics"));
+                                    reveal(path.parent().unwrap());
                                 }
                             }
                         }
