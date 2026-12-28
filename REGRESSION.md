@@ -90,3 +90,14 @@ The earlier cold-cache Galileo captures with the same guest and GPU scheduling c
 | Classic | 17.03 | 17.30 | 0 | 0 |
 
 Occasional long intervals remain. The maximum per route was 33.40, 23.36, 33.75 and 40.77 ms respectively. Averages and percentiles do not rule out individual stalls.
+
+## 2026-12-28 diagnostic reports
+
+The three frontends use [Mido 5bfa7a5](https://github.com/K1ngst0m/Mido/commit/5bfa7a5cf1e4c1ebadc9b95b845dbf9e4eeadbc5). The Linux tests used local x64 release packages in an isolated RecompLauncher library. The public catalog and previously published binaries were outside this check.
+
+- Enabled **Create a setup diagnostic ZIP** during Easy Setup. Each game wrote a setup archive and exposed **Open Diagnostic Reports**. The separate **Launch → Diagnostics** setting started off. Play with it on produced a new report. Switching it off and playing again left the archive set unchanged. The tests covered Redux and Classic separately and verified the copied save trees. A local handler recorded folder requests without opening a file manager.
+- Masakado recorded the update and 18 DLC contents. A selected pack with HD textures off showed one installed pack and zero active keys. Enabling textures produced active keys. Dagda recorded 32 DLC contents and active texture keys. A key count alone does not establish that a specific dialogue draw used a replacement.
+- Each missing game input produced a readable failure archive. Reports contained only `session.txt` and `diagnostics.json`. The tested reports excluded the fixture paths, personal test filenames and launcher token. After a forced termination of Masakado, the last completed ZIP remained readable. Its next interactive launch located the interrupted report with diagnostics disabled.
+- With `--diagnose` enabled, the paired console baselines matched for Masakado (5,250 ticks) and Dagda (5,100). Redux (2,170) and Classic (3,020) matched the independent clear-data traces, PCM digests and user trees. The silent audio backend allows checks of generated samples and queue state only.
+- The engine suite passed 77 tests. The game suites passed 303 in Masakado, 321 in Dagda and 241 in Demonica. Dagda's three opt-in language and timed-save desktop tests were skipped.
+- The Masakado x64 Windows executable ran under Proton 10 with a private launcher data directory. Its ZIP reported the mounted update and 18 DLC contents and excluded the tested paths. This check used the launcher environment variable directly. Native Windows and the Windows launcher UI were outside this test.
