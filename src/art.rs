@@ -1,4 +1,109 @@
 //! LZ11 decoding and clamped bilinear sampling for native HUD artwork.
+use crate::cache::Assets;
+use zakuro_fs::Title;
+use zakuro_gpu::texture::TextureFormat;
+
+pub fn read(title: &Title, path: &str) -> Option<Vec<u8>> {
+    if let Some((_, replacement)) = title
+        .layered
+        .as_ref()
+        .and_then(|l| l.modded_files(|p| p.eq_ignore_ascii_case(path)).pop())
+    {
+        return Some(replacement.to_vec());
+    }
+    let file = title.romfs.as_ref()?.lookup(path).ok()?;
+    if file.data_size > 16 << 20 {
+        return None;
+    }
+    Some(
+        title
+            .read_romfs(&file, 0, file.data_size as usize)?
+            .to_vec(),
+    )
+}
+pub fn texture(d: &[u8]) -> Option<(TextureFormat, u32, u32, &[u8])> {
+    if d.len() < 128 || &d[..4] != b"STEX" {
+        return None;
+    }
+    let (w, h) = (word(d, 12), word(d, 16));
+    if !(8..=4096).contains(&w) || !(8..=4096).contains(&h) || w % 8 != 0 || h % 8 != 0 {
+        return None;
+    }
+    let fmt = match (word(d, 20), word(d, 24)) {
+        (0x8034, _) => TextureFormat::Rgba5551,
+        (0x8033, _) => TextureFormat::Rgba4,
+        (0x8363, _) => TextureFormat::Rgb565,
+        (0x1401, 0x6752) => TextureFormat::Rgba8,
+        (0x1401, 0x6758) => TextureFormat::La8,
+        (0x1401, 0x675b) => TextureFormat::Etc1A4,
+        (0x1401, 0x675a) => TextureFormat::Etc1,
+        (0x1401, 0x6757) => TextureFormat::A8,
+        _ => return None,
+    };
+    let pixels = d.get(word(d, 32) as usize..)?;
+    let len = (w * h * fmt.bits_per_pixel() / 8) as usize;
+    Some((fmt, w, h, pixels.get(..len)?))
+}
+
+pub fn premultiply(rgba: &mut [[u8; 4]]) {
+    // Keep the original straight-to-premultiplied rounding, including
+    // transparent sprite edges. Pixels are valid before handing back to skia.
+    for [r, g, b, a] in rgba {
+        let mul = |v: u8| ((v as u16 * u16::from(*a) + 127) / 255) as u8;
+        *r = mul(*r);
+        *g = mul(*g);
+        *b = mul(*b);
+    }
+}
+
+/// Decode the effective STEX into the same premultiplied bytes used by both
+/// native compositors. Resolve any pack replacement *before* calling this.
+pub fn decode_sheet(source: &[u8], cache: Option<(&Assets, &str)>) -> Option<(u32, u32, Vec<u8>)> {
+    // Tiny sheets and uncompressed RGBA8 decode faster than validating
+    // another file. Keep the cache for larger packed / compressed images.
+    let cache = cache.filter(|_| {
+        source.first() == Some(&17)
+            || (source.len() >= 32768
+                && texture(source)
+                    .is_some_and(|(fmt, _, _, _)| !matches!(fmt, TextureFormat::Rgba8)))
+    });
+    let build = || -> Option<Vec<u8>> {
+        let raw;
+        let d = if source.first() == Some(&17) {
+            raw = decompress(source)?;
+            &raw[..]
+        } else {
+            source
+        };
+        let (fmt, w, h, pixels) = texture(d)?;
+        let mut out = vec![0; (w * h * 4) as usize + 8];
+        out.truncate(out.len() - 8);
+        let rgba = out.as_chunks_mut::<4>().0;
+        if !zakuro_gpu::raster::decode_texture(fmt, w, h, pixels, rgba) {
+            return None;
+        }
+        premultiply(rgba);
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        Some(out)
+    };
+    let mut bytes = match cache {
+        Some((a, key)) => a
+            .bytes(key, &[b"stex-pma-v1", source], 4096 * 4096 * 4 + 8, || {
+                build().ok_or_else(|| "Invalid STEX".into())
+            })
+            .ok()?,
+        None => build()?,
+    };
+    let n = bytes.len().checked_sub(8)?;
+    let (w, h) = (word(&bytes, n), word(&bytes, n + 4));
+    if !(8..=4096).contains(&w) || !(8..=4096).contains(&h) || n != (w * h * 4) as usize {
+        return None;
+    }
+    bytes.truncate(n);
+    Some((w, h, bytes))
+}
+
 fn word(d: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(d[i..i + 4].try_into().unwrap())
 }
@@ -199,4 +304,71 @@ pub unsafe fn sample_pairs<const TILE: bool>(
             over(&mut pixels[xs.len() - 1], s, alpha);
         }
     }
+}
+
+use std::collections::HashMap;
+use zakuro_gpu::pack::texture_id;
+
+/// Title-owned base-level texture identities, including alternate costumes.
+/// An unclassified material keeps the renderer's normal scene treatment.
+pub fn layer_profile(profile: &str) -> HashMap<u64, u8> {
+    profile
+        .lines()
+        .map(|line| {
+            let (id, layer) = line.split_once(' ').expect("texture profile");
+            (u64::from_str_radix(id, 16).unwrap(), layer.parse().unwrap())
+        })
+        .collect()
+}
+
+/// Fonts can be replaced by language packs. Classify their live CFNT pages,
+/// including the last one, rather than depending on stock hashes.
+pub fn font_layers(title: &Title, keys: &mut HashMap<u64, u8>) {
+    let Some(rom) = &title.romfs else { return };
+    let Ok(root) = rom.root() else { return };
+    for (_, dir) in rom
+        .subdirs(&root)
+        .iter()
+        .filter(|(_, d)| d.name.eq_ignore_ascii_case("font"))
+    {
+        for (_, file) in rom.files(dir) {
+            if file.name.ends_with(".bcfnt") {
+                if let Some(font) = read(title, &format!("{}/{}", dir.name, file.name)) {
+                    glyph_pages(&font, keys);
+                }
+            }
+        }
+    }
+}
+fn glyph_pages(bytes: &[u8], keys: &mut HashMap<u64, u8>) -> Option<()> {
+    let word = |at: usize| {
+        Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize)
+    };
+    let sheet = word(36)?;
+    let size = word(sheet + 4)?;
+    let pages = word(sheet + 8)? & 65535;
+    let start = word(sheet + 20)?;
+    if size == 0 || pages == 0 {
+        return None;
+    }
+    let end = start.checked_add(size.checked_mul(pages)?)?;
+    for page in bytes.get(start..end)?.chunks_exact(size) {
+        keys.insert(texture_id(page), 4);
+    }
+    Some(())
+}
+
+#[test]
+fn all_font_sheets_are_ui() {
+    let mut bytes = [0u8; 80];
+    bytes[36] = 40;
+    bytes[44] = 8;
+    bytes[48] = 2;
+    bytes[60] = 64;
+    bytes[79] = 3;
+    let mut keys = HashMap::new();
+    glyph_pages(&bytes, &mut keys).unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[&texture_id(&bytes[72..])], 4);
+    assert!(glyph_pages(&bytes[..79], &mut keys).is_none());
 }

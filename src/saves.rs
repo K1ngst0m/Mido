@@ -4,7 +4,7 @@ use crate::Result;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    path::Path,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -307,4 +307,60 @@ mod tests {
         assert!(restore(root, "../bad").is_err());
         Ok(())
     }
+}
+
+/// A backup ID begins with the creation time in Unix nanoseconds.
+pub fn timestamp(id: &str) -> Option<u64> {
+    id.split_once('-')?.0.parse().ok()
+}
+
+fn ids(parent: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name();
+            let name = id.to_str()?;
+            (name.len() == 32
+                && name.bytes().all(|b| b.is_ascii_hexdigit())
+                && entry.file_type().ok()?.is_dir())
+            .then(|| entry.path())
+        })
+}
+
+/// Scan only valid ID0/ID1 pairs. The game checks its two own archives.
+pub fn scan_profiles(cards: &Path, out: &mut Vec<PathBuf>, accepts: impl Fn(&Path) -> bool) {
+    out.extend(ids(cards).flat_map(|p| ids(&p)).filter(|p| accepts(p)));
+}
+pub fn emulators(accepts: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut bases: Vec<_> = ["XDG_DATA_HOME", "APPDATA"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for sub in [
+            ".local/share",
+            "Library/Application Support",
+            ".var/app/org.citra_emu.citra/data",
+            ".var/app/org.azahar_emu.Azahar/data",
+        ] {
+            bases.push(home.join(sub));
+        }
+    }
+    let mut found = vec![];
+    for base in bases {
+        for app in ["citra-emu", "azahar-emu", "Citra", "Azahar"] {
+            scan_profiles(
+                &base.join(app).join("sdmc/Nintendo 3DS"),
+                &mut found,
+                &accepts,
+            );
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }

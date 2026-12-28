@@ -1,10 +1,12 @@
 //! Timing on the guest, SDL audio and display clocks.
 //! The frontend chooses the reserve floor and interpolation policy.
+mod slow;
 use crate::Result;
 use sdl3::{
     audio::{AudioFormat, AudioSpec, AudioStreamOwner},
     render::WindowCanvas,
 };
+pub use slow::Output;
 use std::time::{Duration, Instant};
 use zakuro_core::{kernel::thread::CPU_CLOCK_HZ, AUDIO_SAMPLE_RATE, CYCLES_PER_FRAME};
 
@@ -25,6 +27,20 @@ pub fn callback_frames(hz: i32, frames: i32) -> usize {
     (AUDIO_SAMPLE_RATE as f64 * f64::from(frames) / f64::from(hz)).ceil() as usize
 }
 
+/// Muting affects playback only. Preserve both the user's volume and guest PCM.
+pub fn gain(volume: u8, mute: bool) -> f32 {
+    if mute {
+        0.0
+    } else {
+        f32::from(volume.min(100)) / 100.0
+    }
+}
+#[test]
+fn mute_does_not_change_the_saved_level() {
+    assert_eq!(gain(35, true), 0.);
+    assert_eq!(gain(35, false), 0.35);
+    assert_eq!(gain(255, false), 1.);
+}
 pub fn set_frequency(stream: &AudioStreamOwner, ratio: f32) -> Result<()> {
     // SDL synchronizes with its device thread. The owner outlives this call.
     if !unsafe { sdl3::sys::audio::SDL_SetAudioStreamFrequencyRatio(stream.raw(), ratio) } {
@@ -35,6 +51,7 @@ pub fn set_frequency(stream: &AudioStreamOwner, ratio: f32) -> Result<()> {
 
 #[derive(Default)]
 pub struct Playback {
+    slow: Option<slow::Slow>,
     pub playing: bool,
     pub starved: u64,
     pub discarded: u64,
@@ -60,9 +77,14 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// Use the effective guest backend. SDL can upload a CPU or a GPU image.
+    pub fn renderer(&mut self, gpu: bool) {
+        crate::support::backend("guest-renderer", if gpu { "vulkan" } else { "software" });
+        self.slow = (!gpu).then(slow::Slow::default);
+    }
     /// SDL reports a device callback in output frames and a queued
     /// stream in input bytes. Both games budget in guest stereo frames.
-    pub fn open_audio(&mut self, sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
+    pub fn open_audio(&mut self, sdl: &sdl3::Sdl) -> Result<Output> {
         let hz = AUDIO_SAMPLE_RATE.round() as i32;
         let spec = AudioSpec {
             freq: Some(hz),
@@ -70,6 +92,7 @@ impl Playback {
             format: Some(AudioFormat::s16_sys()),
         };
         let audio = sdl.audio()?;
+        crate::support::backend("audio", audio.current_audio_driver());
         let device = audio.open_playback_device(&spec)?;
         if let Ok((actual, Some(frames))) = device.format() {
             self.callback_frames = actual.freq.map_or(0, |hz| callback_frames(hz, frames));
@@ -84,7 +107,7 @@ impl Playback {
             self.callback_frames
         );
         log::debug!("Playback stream input/output: {:?}", stream.get_format());
-        Ok(stream)
+        Ok(Output::new(stream))
     }
 
     fn observe_queue(&mut self, frames: usize, speed: f32, extra: usize) -> usize {
@@ -106,7 +129,7 @@ impl Playback {
     /// speeds and any additional reserve are chosen by the game adapter.
     pub fn push_audio(
         &mut self,
-        stream: &AudioStreamOwner,
+        stream: &Output,
         samples: &[[i16; 2]],
         speed: f32,
         extra: usize,
@@ -116,13 +139,26 @@ impl Playback {
         if samples.is_empty() {
             return Ok(0);
         }
-        let frames = stream.queued_bytes()? as usize / STEREO_BYTES;
+        let mut frames = stream.queued_bytes()? as usize / STEREO_BYTES;
+        // A burst of cheap catch-up ticks can outrun the device after a long
+        // software draw. Give the next callback a chance to consume the queue
+        // before dropping real samples. Never block on a stopped device.
+        if frames >= MAX_BUFFER && self.slow.is_some() && self.playing && speed == 1. {
+            let limit = Instant::now() + Duration::from_millis(25);
+            while frames >= MAX_BUFFER && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(1));
+                frames = stream.queued_bytes()? as usize / STEREO_BYTES;
+            }
+        }
         let queued = self.observe_queue(frames, speed, extra);
         if measure || self.playing && queued < PREBUFFER {
             self.available = stream.available_bytes()?;
         }
-        if self.depleted(queued) {
+        if self.depleted(queued) && !stream.covered() {
             self.starved += 1;
+            if self.starved.is_power_of_two() {
+                crate::support::audio(self.starved, self.discarded, self.callback_frames);
+            }
             log::debug!("Playback starved with {frames} input frames, no playable output");
             stream.pause()?;
             self.playing = false;
@@ -133,10 +169,25 @@ impl Playback {
             set_frequency(stream, speed * ratio)?;
         }
         let accepted = if queued < MAX_BUFFER {
-            stream.put_data_i16(samples.as_flattened())?;
+            if self.slow.is_some() {
+                stream.prepare(if speed == 1. { samples } else { &[] })?;
+            }
+            let output = match &mut self.slow {
+                Some(slow) if speed == 1. => slow.adapt(samples, queued, Instant::now()),
+                Some(slow) => {
+                    slow.reset();
+                    samples
+                }
+                None => samples,
+            };
+            stream.put_data_i16(output.as_flattened())?;
             samples.len()
         } else {
+            let first = self.discarded == 0;
             self.discarded += samples.len() as u64;
+            if first {
+                crate::support::audio(self.starved, self.discarded, self.callback_frames);
+            }
             0
         };
         if !self.playing && queued + (accepted as f32 / speed) as usize >= self.target() {
@@ -170,6 +221,9 @@ impl Playback {
     }
 
     pub fn reset_clock(&mut self) {
+        if let Some(slow) = &mut self.slow {
+            slow.reset();
+        }
         self.adjustment = 0.;
         self.drift = 0.;
         self.ratio_ppm = 0;
@@ -197,16 +251,20 @@ impl Playback {
         // a new scene is being prepared.
         let error = (queued as f32 - self.target() as f32) / AUDIO_SAMPLE_RATE as f32;
         // A 60 Hz display and the guest periodically differ by one
-        // picture. Following that whole queue swing with the resampler
-        // makes sustained notes waver. Learn the device offset slowly
-        // inside one tick, recovering faster outside the normal swing.
+        // picture. The normal swing is one tick peak to peak, centred
+        // on the target. Follow the device clock slowly within that band.
+        // Outside it a persistent offset can spend the reserve before the
+        // next short gap in guest PCM. Integrate only the filtered excess
+        // faster, without increasing latency or the playback rate limit.
         self.adjustment += (error - self.adjustment) / 48.;
         let tick = STEP.as_secs_f32();
-        let excess = self.adjustment - self.adjustment.clamp(-tick, tick);
+        let half = tick * 0.5;
+        let excess = self.adjustment - self.adjustment.clamp(-half, half);
         let proportional = self.adjustment / 8. + excess / 2.;
         let correction = proportional + self.drift;
         if correction.abs() < 0.01 || self.adjustment * correction < 0. {
-            self.drift = (self.drift + self.adjustment * tick / 64.).clamp(-0.01, 0.01);
+            let learn = self.adjustment / 64. + excess / 4.;
+            self.drift = (self.drift + learn * tick).clamp(-0.01, 0.01);
         }
         1. + (proportional + self.drift).clamp(-0.01, 0.01)
     }
@@ -261,11 +319,15 @@ pub struct Scanout {
     pub target_us: i64,
     observed: u8,
     direction: i8,
+    startup_us: i64,
 }
 
 #[cfg(target_os = "linux")]
 impl Scanout {
     pub fn align(&mut self, deadline: &mut Instant, lag: i64, startup: bool) {
+        if !startup {
+            self.startup_us = 0;
+        }
         // Zero means no feedback, including a system SDL without the hook.
         // A five-image FIFO can stay four refreshes behind after a
         // window reconfiguration. Keep tracking a sustained backlog.
@@ -274,9 +336,17 @@ impl Scanout {
         }
         let error = lag - self.target_us;
         self.observed = self.observed.saturating_add(1);
-        let shift = if self.observed == 4 && startup {
+        if self.observed == 4 && startup {
             log::debug!("display phase {lag} us target {}", self.target_us);
-            error.unsigned_abs().min(12000)
+            self.startup_us = error.clamp(-12_000, 12_000);
+        }
+        // A single 12 ms correction turns a 60 Hz interval into a 29 ms
+        // hold or a 5 ms burst. Converge over the remaining warm-up frames.
+        // Do not accumulate further feedback while that change is in flight.
+        let shift = if self.startup_us != 0 {
+            let step = self.startup_us.clamp(-1_000, 1_000);
+            self.startup_us -= step;
+            step
         } else if self.observed >= 12 {
             let sign = error.signum() as i8;
             if error.abs() < 1000 || self.direction * sign < 0 {
@@ -287,14 +357,15 @@ impl Scanout {
             if self.direction.abs() < 6 {
                 return;
             }
-            180
+            180 * error.signum()
         } else {
             return;
         };
-        if error > 0 {
-            *deadline += Duration::from_micros(shift);
+        let delta = Duration::from_micros(shift.unsigned_abs());
+        if shift > 0 {
+            *deadline += delta;
         } else {
-            *deadline -= Duration::from_micros(shift);
+            *deadline -= delta;
         }
     }
 }
@@ -370,7 +441,65 @@ pub fn steam_deck() -> bool {
             .is_ok_and(|s| s.trim() == "Valve")
 }
 
+/// Prefer the lighter interpolation schedule without applying Deck window defaults.
+pub fn prefer_ramp() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64")) || steam_deck()
+}
+
 impl Cadence {
+    /// Read the renderer immediately after present. A positive phase
+    /// adjustment can spend at most the caller's spare audio reserve.
+    #[cfg(target_os = "linux")]
+    pub fn align_submit(
+        &mut self,
+        canvas: &WindowCanvas,
+        deadline: &mut Instant,
+        startup: bool,
+        spare: Duration,
+    ) {
+        if self.scanout.target_us <= 0 {
+            return;
+        }
+        // SAFETY: SDL updates the live renderer on this same thread.
+        let lag = unsafe {
+            sdl3::sys::properties::SDL_GetNumberProperty(
+                sdl3::sys::render::SDL_GetRendererProperties(canvas.raw()),
+                c"dagda.present_us".as_ptr(),
+                0,
+            )
+        };
+        let mut aligned = *deadline;
+        self.scanout.align(&mut aligned, lag, startup);
+        if aligned <= *deadline || startup || aligned - *deadline <= spare {
+            *deadline = aligned
+        }
+    }
+
+    /// A fence stall can happen before SDL_RenderPresent. Avoid queuing
+    /// stale input after either sort of stall. Leave sustained overload on
+    /// its own clock.
+    pub fn fifo_deadline(
+        &mut self,
+        playback: &Playback,
+        due: Instant,
+        started: Instant,
+        submit: Instant,
+        done: Instant,
+    ) -> Instant {
+        let since = if playback.work < STEP * 19 / 20 {
+            started.max(due)
+        } else {
+            submit
+        };
+        let deadline = after_present(due, since, done, prebuffer_surplus(playback.reserve));
+        if done.saturating_duration_since(since) >= STEP * 2 {
+            self.recovery = done
+                .saturating_duration_since(deadline + STEP / 2)
+                .min(STEP * 2);
+        }
+        deadline
+    }
+
     pub fn new(hz: f32) -> Self {
         let period = Duration::from_secs_f64(1. / f64::from(hz)).min(STEP);
         Self {
@@ -380,12 +509,12 @@ impl Cadence {
         }
     }
 
-    pub fn sampling(&mut self, requested: Option<&std::ffi::OsStr>, deck_default: bool) {
-        // Only live Deck play on a supported display gets a different default.
+    pub fn sampling(&mut self, requested: Option<&std::ffi::OsStr>, ramp_default: bool) {
+        // Only live play on a supported display gets a different default.
         // Preserve the old fallback for explicit, unrecognised overrides.
         let mode = match requested {
             Some(s) => s.to_str().unwrap_or_default(),
-            None if deck_default && self.period.is_some() => "ramp",
+            None if ramp_default && self.period.is_some() => "ramp",
             None => "phased",
         };
         (self.budget.forced, self.budget.ramp) = match mode {
@@ -568,6 +697,12 @@ mod tests {
         for lag in [0, 5100, 5100, 5100, 0, 5100] {
             scanout.align(&mut due, lag, true);
         }
+        assert_eq!(due, start - Duration::from_micros(1000));
+        scanout.align(&mut due, 0, true);
+        assert_eq!(due, start - Duration::from_micros(1000));
+        for _ in 0..4 {
+            scanout.align(&mut due, 9300, true);
+        }
         let aligned = start - Duration::from_micros(4200);
         assert_eq!(due, aligned);
         for lag in [9300; 12].into_iter().chain([90000, 26000, 9350, 9100]) {
@@ -580,6 +715,45 @@ mod tests {
         assert_eq!(due, aligned + Duration::from_micros(180));
         scanout.align(&mut due, 66_650, false);
         assert_eq!(due, aligned + Duration::from_micros(360));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_alignment_is_bounded_and_cannot_spill_into_live_play() {
+        let start = Instant::now();
+        for (lag, delta) in [(500, -11_900i64), (13_001, 601), (90_000, 12_000)] {
+            let mut scanout = Scanout {
+                target_us: 12_400,
+                ..Scanout::default()
+            };
+            let mut due = start;
+            for n in 0..24 {
+                let before = due;
+                scanout.align(&mut due, if n < 4 { lag } else { 12_400 }, true);
+                assert!(due.max(before) - due.min(before) <= Duration::from_millis(1));
+            }
+            let total = Duration::from_micros(delta.unsigned_abs());
+            assert_eq!(
+                due,
+                if delta > 0 {
+                    start + total
+                } else {
+                    start - total
+                }
+            );
+        }
+
+        let mut scanout = Scanout {
+            target_us: 12_400,
+            ..Scanout::default()
+        };
+        let mut due = start;
+        for _ in 0..4 {
+            scanout.align(&mut due, 32_000, true);
+        }
+        scanout.align(&mut due, 12_400, false);
+        assert_eq!(due, start + Duration::from_millis(1));
+        assert_eq!(scanout.startup_us, 0);
     }
 
     #[test]
@@ -625,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn deck_default_needs_a_period_and_yields_to_every_override() {
+    fn ramp_default_needs_a_period_and_yields_to_every_override() {
         let mut c = Cadence::default();
         c.sampling(None, true);
         assert!(!c.budget.ramp && c.sample_phase().is_none());
@@ -844,6 +1018,49 @@ mod tests {
     }
 
     #[test]
+    fn a_short_mixer_gap_does_not_empty_the_device_on_a_fast_clock() {
+        let hz = AUDIO_SAMPLE_RATE as f64;
+        let tick = STEP.as_secs_f64();
+        let block = callback_frames(44_100, 1024);
+        // Source PCM arrives in packets of 160 frames. During a scene
+        // change six packets are absent, including a whole silent tick.
+        // No compensating burst or artificial silence follows.
+        let packets = |i: usize| (i as f64 * tick * hz / 160.).floor() as usize;
+        for rate in [0.9935, 1., 1.0065, 1.008] {
+            for phase in 0..20 {
+                let mut playback = Playback {
+                    callback_frames: block,
+                    ..Default::default()
+                };
+                let mut queued = playback.target().next_multiple_of(160) as f64;
+                let mut callbacks = f64::from(phase) / 20.;
+                let mut ratio = 1.;
+                let mut missing = 6;
+                for i in 26..=1180 {
+                    // One extra display interval every 354 ticks to track
+                    // the guest clock at 60 Hz.
+                    let periods = if i % 354 == 195 { 2. } else { 1. };
+                    callbacks += periods * rate * hz / (60. * block as f64);
+                    queued -= callbacks.floor() * block as f64 * ratio;
+                    callbacks = callbacks.fract();
+                    assert!(queued > 7., "rate {rate} phase {phase} tick {i}: {queued}");
+                    assert!(queued < MAX_BUFFER as f64);
+                    let mut batch = packets(i) - packets(i - 1);
+                    if i >= 557 {
+                        let lost = batch.min(missing);
+                        missing -= lost;
+                        batch -= lost;
+                    }
+                    if batch > 0 {
+                        ratio = f64::from(playback.ratio(queued.round() as usize));
+                        queued += (batch * 160) as f64;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shed_sustained_delay_but_keep_dumps_and_regular_updates() {
         let mut p = Playback::default();
         for _ in 0..40 {
@@ -867,4 +1084,12 @@ mod tests {
         p.low = true;
         assert!(!p.draw(STEP / 2, false));
     }
+}
+
+/// One phase per guest tick, including required captures. The title decides
+/// whether to carry an overdue picture and how to drain boosted audio.
+pub fn fast_picture(phase: &mut u8, tenths: u8) -> bool {
+    let due = *phase < 10;
+    *phase = ((*phase as u16 + 10) % u16::from(tenths.max(10))) as u8;
+    due
 }

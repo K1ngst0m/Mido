@@ -166,7 +166,7 @@ impl Layout {
     pub(super) fn shift(
         &mut self,
         draw: &Draw,
-        replaced: &HashMap<u64, Replaced>,
+        replaced: &HashMap<usize, Replaced>,
         pass: Pass,
     ) -> Adjustment {
         if self.sheets.is_empty() {
@@ -184,7 +184,7 @@ impl Layout {
             let metrics = tex
                 .replacement
                 .as_ref()
-                .and_then(|m| replaced.get(&m.hash()))
+                .and_then(|m| replaced.get(&super::material_key(m)))
                 .and_then(|r| r.glyphs.as_deref());
             let size = (tex.width, tex.height);
             let sheet = match metrics {

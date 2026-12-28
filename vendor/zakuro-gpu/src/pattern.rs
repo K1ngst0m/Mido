@@ -75,6 +75,12 @@ mod avx {
     }
 }
 
+/// Compare complete pixels, including alpha or stencil, before reducing
+/// an upload or a display transfer to a single value.
+pub(crate) fn repeated_pixel(bytes: &[u8], bpp: usize) -> bool {
+    bytes.len() >= bpp && bytes[bpp..] == bytes[..bytes.len() - bpp]
+}
+
 /// do bytes hold the pattern over and over, from its first byte
 #[cfg(any(test, feature = "vulkan"))]
 pub(crate) fn holds(bytes: &[u8], pattern: &[u8]) -> bool {

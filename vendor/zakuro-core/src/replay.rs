@@ -16,7 +16,16 @@ pub struct Recorder {
 impl Recorder {
     /// starts recording a run whose clock starts at clock
     pub fn create(path: &Path, clock: u64) -> std::io::Result<Recorder> {
-        let mut out = BufWriter::new(File::create(path)?);
+        Self::start(File::create(path)?, clock)
+    }
+
+    /// Atomically reserve a new recording, including when two launches race.
+    pub fn create_new(path: &Path, clock: u64) -> std::io::Result<Recorder> {
+        Self::start(File::create_new(path)?, clock)
+    }
+
+    fn start(file: File, clock: u64) -> std::io::Result<Recorder> {
+        let mut out = BufWriter::new(file);
         writeln!(out, "clock {clock}")?;
         out.flush()?;
         Ok(Recorder { out, last: None, frame: 0 })

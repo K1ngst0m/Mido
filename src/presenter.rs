@@ -48,6 +48,11 @@ fn open(window: Window) -> crate::Result<(WindowCanvas, Arc<SharedDevice>)> {
     let device = Arc::new(SharedDevice::for_window(
         &window.vulkan_instance_extensions()?,
     )?);
+    let (vendor, gpu, driver) = device.adapter_ids();
+    crate::support::backend(
+        "gpu-driver",
+        &format!("{vendor:04x}-{gpu:04x}-{driver:08x}"),
+    );
     let (instance, physical, logical, family) = device.presentation_handles();
     // SAFETY: The window and the handles refer to the same Vulkan loader.
     // The desktop drops its canvas before releasing the shared device.
@@ -232,6 +237,7 @@ pub fn canvas(
             Err(e) => log::warn!("Vulkan presentation unavailable: {e}"),
         }
     }
+    crate::support::stage("SDL upload");
     println!("presentation=sdl-upload");
     Ok((sdl3::render::create_renderer(window(false)?, None)?, None))
 }
@@ -314,10 +320,19 @@ pub struct Startup {
 impl Startup {
     pub fn opened(&mut self, shared: bool) {
         self.shared = shared;
+        crate::support::stage("display ready");
         self.unattended = true;
     }
     pub fn frame(&mut self, frame: u64) {
         self.frame = frame;
+        if frame == 601 {
+            crate::support::stage("startup complete");
+        }
+        if frame == 1 {
+            crate::support::stage("first tick");
+        } else if frame.is_multiple_of(600) {
+            crate::support::tick(frame);
+        }
         self.unattended &= frame <= 600;
     }
     pub fn interactive(&mut self) {
@@ -368,9 +383,19 @@ fn run_inner<T>(
     software: bool,
     mut session: impl FnMut(Renderer, &mut Startup) -> crate::Result<T>,
 ) -> crate::Result<T> {
-    let mut mode = Renderer::Shared;
+    let mut mode = if software {
+        match std::env::var("MIDO_RENDERER").as_deref() {
+            Ok("shared") => Renderer::Shared,
+            Ok("upload") => Renderer::Upload,
+            Ok("software") => Renderer::Software,
+            _ => crate::support::initial_renderer(),
+        }
+    } else {
+        Renderer::Shared
+    };
     loop {
         let mut start = Startup::default();
+        crate::support::backend("renderer", &format!("{mode:?}"));
         let err = match session(mode, &mut start) {
             Err(err) if start.unattended => err,
             result => return result,

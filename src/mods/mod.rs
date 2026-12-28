@@ -183,3 +183,51 @@ pub fn claim(owners: &mut BTreeMap<String, String>, key: String, m: &Manifest) -
     owners.insert(key, m.id.clone());
     Ok(())
 }
+
+/// Validate each installed NCCH within its declared extent, even in a
+/// sparse CIA. A title may require a manifest in addition to a valid RomFS.
+pub fn check_dlc(
+    dlc: &zakuro_fs::Dlc,
+    title: u64,
+    [region, encrypted, damaged]: [&str; 3],
+    mut inspect: impl FnMut(usize, &zakuro_fs::RomFs, &[u8]) -> Result<()>,
+) -> Result<usize> {
+    if dlc.title_id != title {
+        return Err(region.to_string().into());
+    }
+    let image = dlc.image();
+    let mut indices = BTreeSet::new();
+    let mut installed = 0;
+    for (row, c) in dlc.contents.iter().enumerate() {
+        if !indices.insert(c.index) {
+            return Err(damaged.to_owned().into());
+        }
+        let Some(offset) = c.offset else { continue };
+        let end = offset
+            .checked_add(c.size)
+            .filter(|&end| end <= image.len() as u64)
+            .ok_or_else(|| damaged.to_owned())?;
+        let data = &image.data()[offset as usize..end as usize];
+        let ncch = zakuro_fs::NcchHeader::parse(data).map_err(|_| damaged.to_owned())?;
+        if ncch.program_id != title {
+            return Err(region.to_owned().into());
+        }
+        if !ncch.is_decrypted() {
+            return Err(encrypted.to_owned().into());
+        }
+        if !ncch.has_romfs() {
+            return Err(damaged.to_owned().into());
+        }
+        let len = ncch
+            .romfs_offset
+            .checked_add(ncch.romfs_size)
+            .filter(|&n| n <= c.size)
+            .ok_or_else(|| damaged.to_owned())?;
+        let partition = &data[..len as usize];
+        let fs = zakuro_fs::RomFs::parse(partition, ncch.romfs_offset)
+            .map_err(|_| damaged.to_owned())?;
+        inspect(row, &fs, partition)?;
+        installed += 1;
+    }
+    Ok(installed)
+}

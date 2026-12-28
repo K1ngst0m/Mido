@@ -350,6 +350,9 @@ pub(crate) struct Interpolation {
     previous_view: Option<ViewStep>,
     current_view: Option<ViewStep>,
     fades: Fades,
+    // A menu may have no uniform draws. Associate matched quads with
+    // the source surface, never a different LCD in the same batch.
+    quad_motion: Vec<(u32, u32)>,
     /// this frame's counts, see Matches
     draws: u32,
     matched: u32,
@@ -536,6 +539,15 @@ impl Interpolation {
         self.fades.draw(r, vertex, vertices, phase)
     }
 
+    pub(crate) fn sampled_quad(&mut self, address: u32) {
+        let source = (address & 0x0fff_ffff) << 3;
+        if let Some((_, count)) = self.quad_motion.iter_mut().find(|(a, _)| *a == source) {
+            *count += 1;
+        } else {
+            self.quad_motion.push((source, 1));
+        }
+    }
+
     fn counts(&self) -> Matches {
         if self.draws == 0 && !self.fades.now.is_empty() {
             let fades = &self.fades;
@@ -555,7 +567,15 @@ impl Interpolation {
         if self.transfers.len() == 16 {
             self.transfers.pop_front();
         }
-        let counts = self.counts();
+        let mut counts = self.counts();
+        // A moving HUD must never defeat the camera cut test.
+        if counts.jumped * 4 <= counts.matched && counts.matched * 2 >= counts.draws {
+            if let Some(&(_, n)) = self.quad_motion.iter().find(|(a, _)| *a == source) {
+                counts.draws += n;
+                counts.matched += n;
+                counts.moved += n;
+            }
+        }
         self.transfers.push_back((batch, counts));
         counts.smooth()
     }
@@ -569,6 +589,7 @@ impl Interpolation {
         let matches = self.counts();
         self.previous_view = self.current_view.take();
         self.fades.finish();
+        self.quad_motion.clear();
         let mut older = std::mem::replace(&mut self.before, std::mem::take(&mut self.now));
         for drawn in self.before.values_mut() {
             drawn.taken.clear();
@@ -660,6 +681,25 @@ mod tests {
         assert_eq!(i.frame_done().draws, 1);
         assert!(!i.displayed(3).unwrap().smooth());
         assert!(i.displayed(4).unwrap().smooth());
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn immediate_motion_follows_its_transfer_and_respects_camera_cuts() {
+        let mut i = Interpolation::default();
+        i.sampled_quad(0x0300_0000);
+        assert!(!i.transferred(1, 0x1900_0000));
+        assert!(i.transferred(2, 0x1800_0000));
+        i.frame_done();
+        assert!(!i.transferred(3, 0x1800_0000));
+        assert!(i.displayed(2).unwrap().smooth());
+        i.draws = 4;
+        i.matched = 4;
+        i.jumped = 2;
+        for _ in 0..20 {
+            i.sampled_quad(0x0300_0000);
+        }
+        assert!(!i.transferred(4, 0x1800_0000));
     }
 
     #[test]

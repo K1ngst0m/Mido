@@ -8,9 +8,11 @@ pub(super) struct Display {
     pub(super) reduced: Option<Buffer>,
     pub(super) playing: bool,
     pub(super) composed: bool,
+    pub(super) top_only: bool,
     // Match the image the LCD actually selects. A later transfer can be
     // in flight by then, even to another surface for the same screen.
     pub(super) movies: VecDeque<(vk::ImageView, u64, Buffer)>,
+    pub(super) lower: VecDeque<(vk::ImageView, u64, Buffer)>,
     pub(super) grid: Option<Compute>,
     pub(super) compose: Option<Compute>,
     // Image output with and without the material-aware display effects.
@@ -30,9 +32,48 @@ fn movie_bytes(w: u32, h: u32) -> u64 {
     (w * h + w.div_ceil(8) * h.div_ceil(8)) as u64 * 4
 }
 
+type DisplayArgs = [u32; 17];
+
+fn display_bindings(direct: bool) -> [vk::DescriptorType; 5] {
+    use vk::DescriptorType as D;
+    let out = if direct { D::STORAGE_IMAGE } else { D::STORAGE_BUFFER };
+    [D::STORAGE_IMAGE, D::STORAGE_IMAGE, D::STORAGE_BUFFER, D::STORAGE_BUFFER, out]
+}
+
 impl Hardware {
-    pub(crate) fn compose_transfers(&mut self) {
+    pub(crate) fn compose_transfers(&mut self, top_only: bool) {
         self.display.composed = true;
+        self.display.top_only = top_only;
+        // Create the regular presenter before the first paced frame. The
+        // lower screen still goes through a readback in top-only mode.
+        if self.direct {
+            if let Err(error) = self.prepare_display(top_only) {
+                log::debug!("will retry display pipeline creation on first use: {error}");
+            }
+        }
+    }
+
+    fn prepare_display(&mut self, top_only: bool) -> Result<(), String> {
+        self.transfer_pipeline()?;
+        if top_only {
+            self.upright_image_pipeline()?;
+        } else if self.meshes.is_some() {
+            self.prepare_halves()?;
+        }
+        self.direct_pipeline(false)
+    }
+
+    fn direct_pipeline(&mut self, filtered: bool) -> Result<(), String> {
+        if self.display.direct[filtered as usize].is_none() {
+            let code: &[u8] = if filtered {
+                include_bytes!("../../../shaders/effects.comp.spv")
+            } else {
+                include_bytes!("../../../shaders/direct.comp.spv")
+            };
+            let push = std::mem::size_of::<DisplayArgs>() as u32;
+            self.display.direct[filtered as usize] = Some(self.compute(code, &display_bindings(true), push)?);
+        }
+        Ok(())
     }
 
     pub(crate) fn movie_playback(&mut self, active: bool) {
@@ -136,6 +177,49 @@ impl Hardware {
             }
             let flags = std::slice::from_raw_parts(out.mapped.add((w * h * 4) as usize), (gx * gy * 4) as usize);
             Ok(flags.iter().all(|&f| f == 0).then_some(index))
+        }
+    }
+
+    // Keep two pairs of transfers. Reading an older image, a crop or
+    // an unobserved view falls back to the regular synchronous download.
+    pub(super) fn queue_lower(&mut self, image: vk::Image, view: vk::ImageView) -> Result<(), String> {
+        let (w, h) = (320 * self.scale, 240 * self.scale);
+        let bytes = u64::from(w * h * 4);
+        if self.display.lower.len() < 4 {
+            let buf = self.buffer(bytes, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+            self.display.lower.push_back((view, self.batch, buf));
+        } else {
+            // The barrier below orders the write after earlier copies. The
+            // host borrow ends before any subsequent recording can reuse it.
+            self.display.lower.rotate_left(1);
+            let entry = self.display.lower.back_mut().unwrap();
+            if entry.2.size < bytes {
+                return Ok(());
+            }
+            entry.0 = view;
+            entry.1 = self.batch;
+        }
+        let dst = self.display.lower.back().unwrap().2.buffer;
+        self.copy_upright(image, dst, vk::Offset3D::default(), w, h);
+        Ok(())
+    }
+
+    pub(super) fn copy_upright(&mut self, image: vk::Image, dst: vk::Buffer, offset: vk::Offset3D, width: u32, height: u32) {
+        self.unfenced = true;
+        self.barrier();
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_offset(offset)
+            .image_extent(vk::Extent3D { width, height, depth: 1 });
+        let to_host = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+        // safe bc we're recording, outside rendering, into a buffer the image fits
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, dst, &[region]);
+            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
         }
     }
 
@@ -264,12 +348,10 @@ impl Hardware {
                 self.second = Some(batch);
             }
         }
-        use vk::DescriptorType as D;
         let target = params.target.as_ref().filter(|t| std::ptr::eq(t.device, &*self._shared) && t.size == [w, h]);
         let direct = target.and_then(|t| t.storage.map(|view| (t.image, view)));
-        let out_type = if direct.is_some() { D::STORAGE_IMAGE } else { D::STORAGE_BUFFER };
-        let bindings = [D::STORAGE_IMAGE, D::STORAGE_IMAGE, D::STORAGE_BUFFER, D::STORAGE_BUFFER, out_type];
-        let args = [
+        let bindings = display_bindings(direct.is_some());
+        let args: DisplayArgs = [
             w,
             h,
             screen.columns * self.scale - 1,
@@ -296,14 +378,7 @@ impl Hardware {
             self.display.grid = Some(self.compute(include_bytes!("../../../shaders/grid.comp.spv"), &bindings[..4], constant_bytes)?);
         }
         if direct.is_some() {
-            if self.display.direct[filtered as usize].is_none() {
-                let code: &[u8] = if filtered {
-                    include_bytes!("../../../shaders/effects.comp.spv")
-                } else {
-                    include_bytes!("../../../shaders/direct.comp.spv")
-                };
-                self.display.direct[filtered as usize] = Some(self.compute(code, &bindings, constant_bytes)?);
-            }
+            self.direct_pipeline(filtered)?;
         } else if self.display.compose.is_none() {
             self.display.compose = Some(self.compute(include_bytes!("../../../shaders/display.comp.spv"), &bindings, constant_bytes)?);
         }

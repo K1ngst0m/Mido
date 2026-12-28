@@ -1044,6 +1044,7 @@ fn place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport
         let counter_clockwise = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0;
         cull_mode != 0 && (counter_clockwise != flip.is_some()) == (cull_mode == 1)
     };
+    let (mut polygon, mut clipped, mut screen) = (Vec::new(), Vec::new(), Vec::new());
     for (ia, ib, ic) in triangle_indices {
         let (a, b, c) = (at(ia), at(ib), at(ic));
         let [sa, sb, sc] = [slots[a], slots[b], slots[c]];
@@ -1055,8 +1056,9 @@ fn place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport
             }
             continue;
         }
-        let polygon = clip_triangle([shaded[a], shaded[b], shaded[c]]);
-        let screen: Vec<Screen> = polygon.iter().filter_map(to_window).collect();
+        clip_triangle([shaded[a], shaded[b], shaded[c]], &mut polygon, &mut clipped);
+        screen.clear();
+        screen.extend(polygon.iter().filter_map(to_window));
         if screen.len() < 3 || screen.len() != polygon.len() {
             clipped_away += 1;
             continue;
@@ -1359,33 +1361,33 @@ fn held_in_range(mut vertex: Vertex) -> Vertex {
     vertex
 }
 
-/// clips a triangle to the volume the PICA draws
-fn clip_triangle(triangle: [Vertex; 3]) -> Vec<Vertex> {
-    let triangle = triangle.map(held_in_range);
-    let planes = CLIP_PLANES;
-    if triangle.iter().all(inside) {
-        return triangle.to_vec();
+/// Reuse both buffers for the whole draw. Clip in the same plane and edge
+/// order even at the near and far limits of the PICA's 24-bit range.
+fn clip_triangle(triangle: [Vertex; 3], polygon: &mut Vec<Vertex>, clipped: &mut Vec<Vertex>) {
+    polygon.clear();
+    polygon.extend(triangle.map(held_in_range));
+    if polygon.iter().all(inside) {
+        return;
     }
-
-    let mut polygon = triangle.to_vec();
-    for plane in planes {
-        let mut clipped = Vec::with_capacity(polygon.len() + 1);
-        for (i, current) in polygon.iter().enumerate() {
-            let next = &polygon[(i + 1) % polygon.len()];
-            let (d0, d1) = (plane(current), plane(next));
+    for plane in CLIP_PLANES {
+        clipped.clear();
+        let mut d0 = plane(&polygon[0]);
+        for (current, next) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+            let d1 = plane(next);
             if d0 >= 0.0 {
                 clipped.push(*current);
             }
             if (d0 >= 0.0) != (d1 >= 0.0) {
                 clipped.push(current.lerp(next, d0 / (d0 - d1)));
             }
+            d0 = d1;
         }
-        polygon = clipped;
+        std::mem::swap(polygon, clipped);
         if polygon.len() < 3 {
-            return Vec::new();
+            polygon.clear();
+            return;
         }
     }
-    polygon
 }
 
 /// a texture that's rows of a buffer the GPU drew and still holds, the GPU copies it instead of guest memory getting the buffer back
@@ -2903,7 +2905,8 @@ pub fn draw<M: GpuMemory>(
 
     // an index buffer names most vertices several times, fetch and shade each of them once
     let mut scratch = resources.scratch.take().unwrap_or_default();
-    // During translation the CPU can place a mesh three times. Only
+    // While a translation is pending, the CPU can place a mesh for
+    // the real picture and one or two interpolated pictures. Only
     // the uniforms differ. Retain its decoded index order and attributes
     // across those calls unless a write intervened (e.g. a readback).
     #[cfg(feature = "vulkan")]
@@ -2964,7 +2967,7 @@ pub fn draw<M: GpuMemory>(
     }
     fetch(registers, memory, &mut scratch, indexed);
     #[cfg(feature = "vulkan")]
-    if resources.hardware.as_ref().is_some_and(|gpu| gpu.split && gpu.pass != Pass::Real) {
+    if resources.hardware.as_ref().is_some_and(|gpu| gpu.pass != Pass::Real) {
         scratch.decoded_at = memory.writes();
     }
     let order = indexed.then_some(&scratch.order[..]);
@@ -3142,12 +3145,17 @@ fn primitives<'a>(
 }
 
 /// the vertices of each triangle out of count of them, for a list, a strip (1) or a fan (2)
-fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
-    match topology {
-        1 => (2..count).map(|i| if i % 2 == 0 { (i - 2, i - 1, i) } else { (i - 1, i - 2, i) }).collect(),
-        2 => (2..count).map(|i| (0, i - 1, i)).collect(),
-        _ => (0..count / 3).map(|t| (t * 3, t * 3 + 1, t * 3 + 2)).collect(),
-    }
+fn assemble(topology: u32, count: usize) -> impl ExactSizeIterator<Item = (usize, usize, usize)> {
+    let triangles = match topology {
+        1 | 2 => count.saturating_sub(2),
+        _ => count / 3,
+    };
+    (0..triangles).map(move |i| match topology {
+        1 if i % 2 == 1 => (i + 1, i, i + 2),
+        1 => (i, i + 1, i + 2),
+        2 => (0, i + 1, i + 2),
+        _ => (i * 3, i * 3 + 1, i * 3 + 2),
+    })
 }
 
 /// assembles shaded vertices into triangles like the primitive config says and fills them w/ the current back end state
@@ -3169,10 +3177,21 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     let (target_width, target_height) = (buffer_width, buffer_height);
     // drawing stays inside the viewport, its rows flipped on an upside down buffer
     let (bottom, top) = ((viewport_y.round() as i32).max(0), viewport_top.min(buffer_height as i32));
-    let (bottom, top) = match upside_down(registers) {
+    let (mut bottom, mut top) = match upside_down(registers) {
         true => (buffer_height as i32 - top, buffer_height as i32 - bottom),
         false => (bottom, top),
     };
+
+    let mut left = (viewport_x.round() as i32).max(0);
+    let mut right = viewport_right.min(buffer_width as i32);
+    // Mode 3 keeps the inside. PICA includes both corners, while both renderers exclude the right and top edges.
+    if registers[REG_SCISSOR_TEST] & 3 == 3 {
+        let (from, to) = (registers[REG_SCISSOR_START], registers[REG_SCISSOR_END]);
+        left = left.max((from & 0x3FF) as i32);
+        bottom = bottom.max((from >> 16 & 0x3FF) as i32);
+        right = right.min((to & 0x3FF) as i32 + 1).max(left);
+        top = top.min((to >> 16 & 0x3FF) as i32 + 1).max(bottom);
+    }
 
     // draws happen way more often than fills or transfers (thousands per second vs dozens),
     // so this stays at trace level to keep debug usable for spotting the rarer GX commands
@@ -3203,7 +3222,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             // one memory holds as drawn is still the GPU's to copy, unless the unit reads smaller sizes after it, which memory has
             let one_size = |texture: &DrawnTexture| level_count(registers, TEXTURE_UNIT_BASES[unit], texture.width, texture.height) == 1;
             *drawn = drawn_texture(registers, memory, unit)
-                .filter(|texture| hardware.holds(texture) || (one_size(texture) && hardware.holds_unchanged(memory, texture)));
+                .filter(|texture| hardware.holds(texture) || (one_size(texture) && (hardware.holds_glow(texture) || hardware.holds_unchanged(memory, texture))));
             if let Some(texture) = drawn {
                 covered[unit] = hardware.covered_rows(texture);
                 continue;
@@ -3911,6 +3930,62 @@ mod tests {
                 let red = ColorFormat::Rgba8.decode(&raw) == [255, 0, 0, 255];
                 assert_eq!(red, row < 4, "row {row}, column {x}");
             }
+        }
+    }
+
+    #[test]
+    fn scissor_intersects_the_viewport_and_includes_the_last_pixel() {
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_XY] = 2 | (1 << 16);
+        registers[REG_VIEWPORT_WIDTH] = float24(2.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(3.0);
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        let mut draw = |mode, start, end| {
+            registers[REG_SCISSOR_TEST] = mode;
+            registers[REG_SCISSOR_START] = start;
+            registers[REG_SCISSOR_END] = end;
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED))
+        };
+        assert_eq!(draw(0, 0, 0), 24);
+        assert_eq!(draw(3, 1 | (3 << 16), 3 | (7 << 16)), 8);
+        assert_eq!(draw(3, 5 | (6 << 16), 5 | (6 << 16)), 1);
+        assert_eq!(draw(3, 6, 7 | (7 << 16)), 0);
+        assert_eq!(draw(3, 4, 3 | (7 << 16)), 0);
+    }
+
+    #[test]
+    fn adjacent_scissors_keep_each_draw_in_its_own_columns() {
+        let check = |mut resources: Resources| {
+            let mut registers = target_registers();
+            let mut memory = ConsoleMemory::default();
+            registers[REG_SCISSOR_TEST] = 3;
+            for (x, color) in [(0, RED), (4, GREEN)] {
+                registers[REG_SCISSOR_START] = x | (1 << 16);
+                registers[REG_SCISSOR_END] = (x + 3) | (5 << 16);
+                rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, color));
+            }
+            #[cfg(feature = "vulkan")]
+            if let Some(hardware) = &mut resources.hardware {
+                hardware.sync(&mut memory, COLOR, 8 * 8 * 4).unwrap();
+            }
+            let pixels = pixels(&mut memory);
+            for row in 0..8 {
+                for x in 0..8 {
+                    let index = crate::format::morton_offset(x, row, 8, 1) as usize;
+                    let expected = match (row, x) {
+                        (2..=6, 0..=3) => [255, 0, 0, 255],
+                        (2..=6, _) => [0, 255, 0, 255],
+                        _ => [0; 4],
+                    };
+                    assert_eq!(pixels[index], expected, "row {row}, column {x}");
+                }
+            }
+        };
+        check(Resources::default());
+        #[cfg(feature = "vulkan")]
+        if let Ok(hardware) = hardware::Hardware::new() {
+            check(Resources { hardware: Some(hardware), ..Default::default() });
         }
     }
 
@@ -5253,6 +5328,10 @@ mod tests {
             Some(&self.arrays[at..end])
         }
 
+        fn writes(&self) -> Option<u64> {
+            Some(self.writes)
+        }
+
         fn watch(&mut self, addr: u32, len: u32) -> Option<u64> {
             let at = self.at(addr)?;
             (at + len as usize <= self.arrays.len()).then_some(self.writes)
@@ -5261,6 +5340,39 @@ mod tests {
         fn unchanged(&mut self, addr: u32, len: u32, watch: u64) -> bool {
             self.at(addr).is_some_and(|at| self.written[at >> 8..(at + len as usize).div_ceil(0x100)].iter().all(|&write| write <= watch))
         }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn ordinary_twin_reuses_inputs_only_until_a_write_or_another_draw() {
+        let Ok(hardware) = hardware::Hardware::new() else { return };
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut memory = ArrayMemory::new();
+        let unit = ShaderUnit::new();
+        // Force CPU input decoding on either type of device. A zero viewport
+        // stops after fetch, so even an intervening readback is under test control.
+        let mut r = vec![0u32; 0x300];
+        r[REG_GEOSTAGE_CONFIG] = 2;
+        r[REG_VERTEX_COUNT] = 3;
+        r[REG_ATTRIBUTE_BASE] = 0x2000_0000 >> 3;
+        r[REG_ATTRIBUTE_FORMAT_LOW] = 0xf;
+        r[REG_ATTRIBUTE_LOADER + 2] = (1 << 28) | (16 << 16);
+        let mut sample = |pass, memory: &mut ArrayMemory| {
+            memory.sliced.clear();
+            resources.set_pass(pass);
+            draw(&r, &unit, &unit, &[shader::ZERO; 16], memory, &mut resources, false, None);
+            resources.scratch.as_ref().unwrap().inputs[0][0][0]
+        };
+        memory.write(ArrayMemory::START, &1f32.to_le_bytes());
+        assert_eq!(sample(Pass::Twinned, &mut memory), 1.);
+        assert!(!memory.sliced.is_empty());
+        assert_eq!(sample(Pass::Twin, &mut memory), 1.);
+        assert!(memory.sliced.is_empty());
+        memory.write(ArrayMemory::START, &2f32.to_le_bytes());
+        assert_eq!(sample(Pass::Twin, &mut memory), 2.);
+        assert!(!memory.sliced.is_empty());
+        assert_eq!(sample(Pass::Twinned, &mut memory), 2.);
+        assert!(!memory.sliced.is_empty());
     }
 
     /// a draw's arrays, once they stayed the same,
@@ -6452,7 +6564,7 @@ mod tests {
                 let mut indices = vec![99];
                 assemble_into(topology, count, |i| 100 + i as u32, &mut indices);
                 let triangles: Vec<u32> =
-                    assemble(topology, count).into_iter().flat_map(|(a, b, c)| [a, b, c].map(|i| 100 + i as u32)).collect();
+                    assemble(topology, count).flat_map(|(a, b, c)| [a, b, c].map(|i| 100 + i as u32)).collect();
                 assert_eq!(indices, triangles, "topology {topology}, {count} vertices");
             }
         }
@@ -6740,6 +6852,82 @@ mod tests {
 
     #[cfg(feature = "vulkan")]
     #[test]
+    fn observed_lower_views_follow_the_transfer_without_another_submission() {
+        use crate::format::ColorFormat::Rgba8;
+        let Ok(device) = hardware::own_device() else { return };
+        let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
+        let scale = hardware.set_scale(2) as usize;
+        hardware.compose_transfers(true);
+        hardware.set_twins(true);
+        let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_WIDTH] = float24(120.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(160.0);
+        registers[REG_DEPTH_BUFFER_ADDRESS] = 0x8_0000 >> 3;
+        registers[REG_FRAMEBUFFER_DIMENSIONS] = 240 | (319 << 12) | 1 << 24;
+        let mut memory = ConsoleMemory::default();
+        let transfer = hardware::Transfer {
+            input: COLOR,
+            output: 0x10_0000,
+            input_width: 240,
+            output_width: 240,
+            output_height: 320,
+            copy: (240, 320),
+            scale: (1, 1),
+            flip: false,
+            input_linear: false,
+            output_tiled: false,
+            input_format: Rgba8,
+            output_format: Rgba8,
+        };
+        let mut previous: Option<(crate::ScreenRef, [u8; 4])> = None;
+        // Observe the two views on different frames. Alternate destinations
+        // and run well past the queue depth, including an intervening crop.
+        for i in 0..10 {
+            let output = transfer.output + (i % 2) * 0x6_0000;
+            let colors = if i % 4 < 2 { [BLUE, GREEN] } else { [GREEN, RED] };
+            for (pass, color) in [(Pass::Twinned, colors[0]), (Pass::Twin, colors[1])] {
+                resources.hardware.as_mut().unwrap().pass = pass;
+                rasterize_shaded(&registers, &mut memory, &mut resources, &cover(0.0, color));
+            }
+            let hardware = resources.hardware.as_mut().unwrap();
+            hardware.pass = Pass::Real;
+            assert!(hardware.display_transfer(&mut memory, &hardware::Transfer { output, ..transfer }).unwrap());
+            let screen = hardware.screen(output, (240, 320), 240, Rgba8, &[]).unwrap();
+            for twin in [false, true] {
+                if twin && i < 2 {
+                    continue;
+                }
+                let before = hardware.last_submission();
+                let (pixels, factor) = hardware.upright_view(screen, twin).unwrap();
+                assert_eq!(factor as usize, scale);
+                assert_eq!(pixels.len(), 320 * 240 * 4 * scale * scale);
+                let expected = colors[twin as usize].map(|c| (c * 255.) as u8);
+                assert!(pixels.chunks_exact(4).all(|px| px == expected), "frame {i}, twin {twin}");
+                assert_eq!(hardware.last_submission() == before, i >= if twin { 4 } else { 2 });
+            }
+            if let Some((last, expected)) = previous {
+                // The front LCD can still select the previous pair after
+                // the next display transfer has already been submitted.
+                let before = hardware.last_submission();
+                assert!(hardware.upright_view(last, true).unwrap().0.chunks_exact(4).all(|px| px == expected));
+                assert_eq!(hardware.last_submission(), before);
+            }
+            if i >= 4 {
+                previous = Some((screen, colors[1].map(|c| (c * 255.) as u8)));
+            }
+            if i == 6 {
+                let crop = crate::ScreenRef { rows: (7, 131), columns: 226, ..screen };
+                let before = hardware.last_submission();
+                let (pixels, _) = hardware.upright_view(crop, false).unwrap();
+                assert_eq!(pixels.len(), 131 * 226 * 4 * scale * scale);
+                assert_ne!(hardware.last_submission(), before);
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
     fn queued_movie_frames_keep_new_colors_and_subpixel_edges() {
         use crate::format::ColorFormat::Rgba8;
         let Ok(device) = hardware::own_device() else { return };
@@ -6940,7 +7128,7 @@ mod tests {
             let mut hardware = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
             assert_eq!(hardware.set_scale(scale), scale);
             if composed {
-                hardware.compose_transfers();
+                hardware.compose_transfers(false);
             }
             hardware.set_twins(between.is_some());
             let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
@@ -7022,7 +7210,7 @@ mod tests {
         const OUTPUT: u32 = 0x10_0000;
         let Ok(device) = hardware::own_device() else { return };
         let mut gpu = hardware::Hardware::with_device(std::sync::Arc::new(device), true, None).unwrap();
-        gpu.compose_transfers();
+        gpu.compose_transfers(false);
         gpu.next_phase = Some(0.5);
         let mut resources = Resources { hardware: Some(gpu), ..Default::default() };
         let mut memory = ConsoleMemory::default();

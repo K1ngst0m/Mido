@@ -329,6 +329,8 @@ impl Active {
                 }
                 let codec = charset::Codec::new(&spec.alphabet)?;
                 let bytes = local(&dir, &spec.file)?;
+                let font_key = Sha256::digest(&bytes);
+                let assets = mido::cache::Assets::new(&options.data, title.program_id());
                 let font = ab_glyph::FontArc::try_from_vec(bytes)
                     .map_err(|_| "Cannot decode package font")?;
                 for font_name in FONTS {
@@ -338,10 +340,19 @@ impl Active {
                         format!("romfs/{}", path.to_ascii_lowercase()),
                         &m,
                     )?;
-                    content.insert(
-                        path.clone(),
-                        codec.rasterize(&font, original(&title, &path)?)?,
-                    );
+                    let src = original(&title, &path)?;
+                    let build = || codec.rasterize(&font, src);
+                    let bytes = if options.verify || trial.is_some() {
+                        build()?
+                    } else {
+                        assets.bytes(
+                            &path,
+                            &[b"bcfnt-v1", &font_key, spec.alphabet.as_bytes(), src],
+                            32 << 20,
+                            build,
+                        )?
+                    };
+                    content.insert(path, bytes);
                 }
                 result.codec = codec;
                 result.typeface = Some(font);

@@ -7,3 +7,4 @@
 *.cia
 *.sav
 *.ppm
+__pycache__/

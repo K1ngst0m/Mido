@@ -74,7 +74,8 @@ impl Entry {
         use Category::*;
         let counts = [Demons, Portraits, Backgrounds, Models, Fonts, Interface]
             .map(|k| self.counts.get(&k).copied().unwrap_or(0));
-        self.counts.len() == 6
+        TITLE == 0x0004_0000_0019_A200
+            && self.counts.len() == 6
             && matches!(
                 counts,
                 [302, 201, 131, 4, 7, 112] | [297, 208, 126, 4, 7, 115]
@@ -85,17 +86,18 @@ impl Entry {
         self.disabled.clear();
         // A renamed copy of the tested distribution can still be recognized.
         // Other packs should retain all categories, including their fonts.
-        let hd = self.name.eq_ignore_ascii_case("SMTIVAHD")
-            || [
-                (Demons, 599),
-                (Portraits, 409),
-                (Backgrounds, 257),
-                (Models, 8),
-                (Fonts, 14),
-                (Interface, 227),
-            ]
-            .iter()
-            .all(|(k, n)| self.counts.get(k) == Some(n));
+        let hd = TITLE == 0x0004_0000_0019_A200
+            && (self.name.eq_ignore_ascii_case("SMTIVAHD")
+                || [
+                    (Demons, 599),
+                    (Portraits, 409),
+                    (Backgrounds, 257),
+                    (Models, 8),
+                    (Fonts, 14),
+                    (Interface, 227),
+                ]
+                .iter()
+                .all(|(k, n)| self.counts.get(k) == Some(n)));
         if hd && self.counts.contains_key(&Backgrounds) {
             self.disabled.insert(Backgrounds);
         }
@@ -300,5 +302,72 @@ impl Live {
         if entry.is_some_and(|e| self.counts(e).is_none()) {
             *self = Self::default();
         }
+    }
+}
+
+/// Detach on cancellation. An outstanding storage read may block for a long
+/// time. The worker alone owns staging until the menu accepts the result.
+pub struct ImportJob {
+    #[allow(dead_code)] // The SJ menu displays only progress.
+    pub name: String,
+    progress: Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<std::result::Result<Staged, String>>>,
+}
+impl ImportJob {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn worker(&self) -> Weak<std::sync::atomic::AtomicUsize> {
+        Arc::downgrade(&self.progress)
+    }
+    pub fn start(data: PathBuf, source: PathBuf) -> std::io::Result<Self> {
+        let name = source
+            .file_name()
+            .unwrap_or_else(|| source.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        Self::spawn(name, move |progress| {
+            stage(&data, &source, progress).map_err(|e| e.to_string())
+        })
+    }
+    pub(crate) fn spawn(
+        name: String,
+        work: impl FnOnce(&mut dyn FnMut(usize) -> bool) -> std::result::Result<Staged, String>
+            + Send
+            + 'static,
+    ) -> std::io::Result<Self> {
+        let progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let signal = progress.clone();
+        let handle = std::thread::Builder::new()
+            .name("texture-import".into())
+            .spawn(move || {
+                work(&mut |n| {
+                    signal.fetch_max(n, std::sync::atomic::Ordering::Relaxed) != usize::MAX
+                })
+            })?;
+        Ok(Self {
+            name,
+            progress,
+            handle: Some(handle),
+        })
+    }
+    pub fn count(&self) -> usize {
+        self.progress.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn poll(&mut self) -> Option<std::result::Result<Staged, String>> {
+        if !self.handle.as_ref()?.is_finished() {
+            return None;
+        }
+        Some(
+            self.handle
+                .take()?
+                .join()
+                .unwrap_or_else(|_| Err("Texture reader stopped".into())),
+        )
+    }
+}
+impl Drop for ImportJob {
+    fn drop(&mut self) {
+        self.progress
+            .store(usize::MAX, std::sync::atomic::Ordering::Relaxed)
     }
 }

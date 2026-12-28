@@ -320,6 +320,7 @@ pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<
     drop(kept);
     let program = program.clone();
     let spawned = std::thread::Builder::new().name("shader jit".to_owned()).spawn(move || {
+        crate::background_compiler();
         let found = compile_logged(&program, key.1, Tier::Quick);
         codes().insert(key, Slot::Done(found));
     });
@@ -334,6 +335,7 @@ pub(super) fn compiled(unit: &ShaderUnit, program: &Arc<Program>) -> Option<Arc<
 /// and puts it in the quick code's place unless that's gone since
 fn upgrade(program: Arc<Program>, key: (u64, u32), quick: Arc<Compiled>) {
     let spawned = std::thread::Builder::new().name("shader jit".to_owned()).spawn(move || {
+        crate::background_compiler();
         let Some(full) = compile_logged(&program, key.1, Tier::Full) else { return };
         let mut kept = codes();
         // a program that gave up while it compiled stays given up

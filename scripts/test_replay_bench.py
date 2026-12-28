@@ -6,6 +6,7 @@ import runpy
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 bench = SimpleNamespace(**runpy.run_path(Path(__file__).with_name("replay-bench.py")))
@@ -53,6 +54,16 @@ class Bench(unittest.TestCase):
         (folder/"power.tsv").write_text("unix_us\tapu_uW\n0\t6000000\n120000\t6000000\n")
         return folder
 
+    def test_sj_counts_extra_presentations_and_rejects_truncation(self):
+        tsv = self.args.before[0] / "mido.tsv"
+        stats = bench.sj_stats(tsv, 5, 1, 5)
+        self.assertEqual(stats["intervals"], 4)
+        self.assertEqual(stats["refills"], 1)
+        with self.assertRaisesRegex(ValueError, "presentation count"):
+            bench.sj_stats(tsv, 5, 1, 6)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            bench.sj_stats(tsv, 6, 1, 5)
+
     def test_present_intervals_and_queue_events(self):
         report = bench.compare(self.args)
         stats = report["stats"]["iv/native/selected/after"]
@@ -88,6 +99,25 @@ class Bench(unittest.TestCase):
         self.args.after *= 2
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             bench.compare(self.args)
+
+    @mock.patch.dict("os.environ", {"MESA_SHADER_CACHE_DIR": "/ignored",
+                                    "DEMONICA_SAMPLING": "midpoint"})
+    def test_sampling_and_driver_cache_are_private_to_the_trial(self):
+        tape = self.home / "inputs.txt"
+        tape.write_text("clock 1\n")
+        seed = bench.fingerprint({})
+        for game, prefix in (("iv", "MASAKADO"), ("iva", "DAGDA"), ("sj", "DEMONICA")):
+            env = bench.profile(self.home, tape, None, seed, None, game=game, sampling="ramp")
+            self.assertNotIn("MESA_SHADER_CACHE_DIR", env)
+            self.assertEqual({k: v for k, v in env.items() if k in (
+                "MASAKADO_SAMPLING", "DAGDA_SAMPLING", "DEMONICA_SAMPLING")},
+                {prefix + "_SAMPLING": "ramp"})
+        env = bench.profile(self.home, tape, None, seed, None, game="sj")
+        self.assertNotIn("DEMONICA_SAMPLING", env)
+        empty = self.home / "empty"
+        empty.mkdir()
+        with self.assertRaisesRegex(ValueError, "populated"):
+            bench.profile(self.home, tape, None, seed, empty, game="sj")
 
     def test_profile_requires_copy_and_fixed_clock(self):
         tape = self.home/"inputs.txt"

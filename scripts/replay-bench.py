@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Pick replay windows once, then compare paced SDL runs of those windows.
 
+Demonica runs use a private SDL display and a separate results format.
+  replay-bench.py sj fixture/ trial/ --binary DEMONICA --rom REDUX --frames 1800 --hd PACKS
+  Add --classic --ds GAME.nds for Classic. Dummy audio measures only the queue.
+
 Example (run separately for each cache policy):
   replay-bench.py survey routes.json survey/ --game iv --binary MASAKADO --rom IV
   replay-bench.py survey routes.json survey/ --game iva --binary DAGDA --rom IVA
@@ -366,7 +370,7 @@ def user_tree(path):
     return {str(p.relative_to(path)): digest(p) for p in path.rglob("*") if p.is_file()}
 
 
-def profile(data, tape, user, seed, cache, *, discovery=False):
+def profile(data, tape, user, seed, cache, *, discovery=False, game=None, sampling=None):
     with tape.open() as stream:
         if not re.fullmatch(r"clock [0-9]+", stream.readline().strip()):
             raise ValueError("A fixed recording clock is required")
@@ -375,12 +379,20 @@ def profile(data, tape, user, seed, cache, *, discovery=False):
     if fingerprint(user_tree(data/"user")) != seed:
         raise ValueError("Starting files differ from the route")
     env = {k: v for k, v in os.environ.items() if not k.startswith((
-        "RL_", "RECOMPLAUNCHER_", "DAGDA_", "MASAKADO_", "ZAKURO_", "MIDO_",
+        "RL_", "RECOMPLAUNCHER_", "DAGDA_", "MASAKADO_", "DEMONICA_", "ZAKURO_", "MIDO_",
         "SteamAppId", "SteamGameId"))}
+    # A global Mesa directory overrides XDG_CACHE_HOME and can turn a
+    # nominally cold run into a warm one on the Deck.
+    env.pop("MESA_SHADER_CACHE_DIR", None)
+    if sampling:
+        prefix = {"iv": "MASAKADO", "iva": "DAGDA", "sj": "DEMONICA"}[game]
+        env[prefix + "_SAMPLING"] = sampling
     if cache and discovery:
         cache.mkdir(parents=True, exist_ok=True)
         (data/"cache").symlink_to(cache.resolve(), target_is_directory=True)
     elif cache:
+        if not cache.is_dir() or not any(cache.iterdir()):
+            raise ValueError("Warm runs require a populated private cache")
         # Driver and game caches can both change on exit. Mutating the
         # primer makes a second measured run warmer than the first one.
         if (data/"cache").resolve().is_relative_to(cache.resolve()):
@@ -480,16 +492,13 @@ def record(args):
     user = args.fixture / "user"
     if digest(tape) != route["sha"]:
         raise ValueError("Recording differs from plan")
-    if args.cache and (not args.cache.is_dir() or not any(args.cache.iterdir())):
-        raise ValueError("Warm runs require a populated private cache")
     args.directory.mkdir(parents=True)
     log = args.directory/"log"
     with tempfile.TemporaryDirectory(dir=args.directory) as temp:
         data = Path(temp).resolve()
-        env = profile(data, tape, user if user.exists() else None, route["seed"], args.cache)
+        env = profile(data, tape, user if user.exists() else None, route["seed"], args.cache,
+                      game=game, sampling=args.sampling)
         primer = fingerprint(user_tree(data/"cache")) if args.cache else None
-        if args.sampling:
-            env[("MASAKADO" if game == "iv" else "DAGDA") + "_SAMPLING"] = args.sampling
         command = replay_command(args, data, tape, frames)
         if game == "iv":
             command.append("--hd" if args.hd else "--no-hd")
@@ -530,6 +539,80 @@ def record(args):
             (data/"cache").replace(args.directory/"cache")
 
 
+def sj_stats(trace, frames, skip, presented):
+    with trace.open() as stream:
+        rows = [{k: int(v) for k, v in r.items() if k != "scene"}
+                for r in csv.DictReader(stream, delimiter="\t")]
+    if len(rows) != frames or any(r["frame"] != i or r["dump"]
+                                   for i, r in enumerate(rows, 1)):
+        raise ValueError("Incomplete replay or captured frames")
+    shown = 1 + sum((r["interval_us"] > 0) + (r["extra_interval_us"] > 0) for r in rows)
+    if shown != presented:
+        raise ValueError("Unexpected presentation count")
+    stats = Stats()
+    stats.add(dict(rows=rows, power=[]), skip + 1, frames)
+    return stats.summarize()
+
+
+def sj(args):
+    """Run one campaign from a copied user tree. HD text and DS faces
+    have their own mounts and must never satisfy the user pack check."""
+    if not 1 <= args.skip < args.frames:
+        raise ValueError("Choose a positive lead-in shorter than the replay")
+    if args.classic and not args.ds:
+        raise ValueError("Classic requires --ds")
+    tape = (args.fixture / "inputs.txt").resolve(strict=True)
+    user = args.fixture / "user"
+    seed = fingerprint(user_tree(user))
+    args.directory.mkdir(parents=True)
+    with tempfile.TemporaryDirectory(dir=args.directory) as tmp:
+        data = Path(tmp).resolve()
+        env = profile(data, tape, user, seed, args.cache, game="sj", sampling=args.sampling)
+        primer = fingerprint(user_tree(data/"cache")) if args.cache else None
+        command = [args.binary.resolve(strict=True), "--game", args.rom.resolve(strict=True),
+                   "--data", data, "--raw-replay", tape, "--frames", str(args.frames),
+                   "--trace", "--interpolation", "--fullscreen", "--resolution", str(args.scale)]
+        if args.classic:
+            command.extend(["--campaign", "classic-preview"])
+        if args.ds:
+            command.extend(["--ds", args.ds.resolve(strict=True), "--art", "ds"])
+        if args.hd_font:
+            command.append("--hd-font")
+        if args.hd:
+            pack = digest(args.hd / "library.json")
+            (data/"texture-packs").symlink_to(args.hd.resolve(strict=True), target_is_directory=True)
+            command.append("--replay-pack")
+        log = args.directory/"log"
+        capture(args, data, log, command, env)
+        text = log.read_text(errors="replace")
+        fields = dict(re.findall(r"\b(\w+)=([\w.-]+)", text))
+        campaign = "classic-preview-v1" if args.classic else "redux"
+        if (fields.get("presentation") != "shared-vulkan" or fields.get("campaign") != campaign
+                or fields.get("completed") != str(args.frames) or fields.get("unmapped") != "0"
+                or not re.fullmatch("[0-9a-f]{64}", fields.get("pcm_sha256", ""))
+                or fields.get("hd_font") != str(args.hd_font).lower()
+                or fields.get("art") != ("Ds" if args.ds else "Redux")):
+            raise ValueError(f"Unexpected replay configuration or incomplete run, see {log}")
+        if args.hd and (int(fields.get("user_decoded", 0)) <= 0 or
+                        digest(args.hd / "library.json") != pack):
+            raise ValueError("Pack changed or no user textures decoded")
+        if fingerprint(user_tree(user)) != seed:
+            raise ValueError("Fixture changed during replay")
+        result = sj_stats(data/"mido.tsv", args.frames, args.skip, int(fields["presented"]))
+        result.update(campaign=campaign, binary=digest(args.binary), seed=seed, tape=digest(tape),
+                      frames=args.frames, skip=args.skip, scale=args.scale, hd_font=args.hd_font,
+                      sampling=args.sampling, primer_sha256=primer,
+                      art=fields["art"], audio=fields.get("audio_driver", "unavailable"),
+                      pack=pack if args.hd else None, user_decoded=int(fields.get("user_decoded", 0)),
+                      cache="warm" if args.cache else "cold", pcm=fields["pcm_sha256"],
+                      progress=digest(data/"trace.tsv"), save=fingerprint(user_tree(data/"user")))
+        (data/"mido.tsv").replace(args.directory/"mido.tsv")
+        if args.keep_cache:
+            (data/"cache").replace(args.directory/"cache")
+        (args.directory/"result.json").write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(required=True)
@@ -548,7 +631,6 @@ def main():
     run.add_argument("fixture", type=Path, help="Private inputs.txt and matching user/ directory")
     run.add_argument("directory", type=Path, help="New results directory for this trial")
     run.add_argument("--display", required=True, help="Label for the test display, e.g. 1280x800@60")
-    run.add_argument("--sampling", choices=("phased", "ramp", "adaptive", "midpoint"))
     caches = run.add_mutually_exclusive_group()
     caches.add_argument("--cache", type=Path, help="Copy a warmed cache for this trial, otherwise start cold")
     caches.add_argument("--keep-cache", action="store_true", help="Keep the cold run's cache/ for warm repeats")
@@ -561,7 +643,24 @@ def main():
     scan.add_argument("--keys", nargs="+", help="Run a subset of the route map")
     scan.add_argument("--game", choices=("iv", "iva"), required=True)
     scan.set_defaults(action=survey)
-    for command in (run, scan):
+    single = sub.add_parser("sj", help="Paced Demonica replay in a temporary campaign profile")
+    single.add_argument("fixture", type=Path, help="Private inputs.txt and user/ directory")
+    single.add_argument("directory", type=Path, help="New result directory")
+    single.add_argument("--frames", type=int, required=True)
+    single.add_argument("--skip", type=int, default=300)
+    single.add_argument("--classic", action="store_true")
+    single.add_argument("--ds", type=Path, help="US DS cartridge for DS artwork and Classic")
+    single.add_argument("--hd-font", action="store_true")
+    single.add_argument("--hd", type=Path, help="Private installed texture-packs with an enabled pack")
+    cache = single.add_mutually_exclusive_group()
+    cache.add_argument("--cache", type=Path, help="Copy the primer cache for a warm run")
+    cache.add_argument("--keep-cache", action="store_true")
+    single.set_defaults(action=sj, power=None)
+    for command in (run, single):
+        command.add_argument("--sampling", choices=("phased", "ramp", "adaptive", "midpoint"),
+                             help="Use ramp to match live interpolated play on Steam Deck at 60 Hz. "
+                                  "Omit to preserve the replay default.")
+    for command in (run, scan, single):
         command.add_argument("--binary", type=Path, required=True)
         command.add_argument("--rom", type=Path, required=True)
         command.add_argument("--scale", type=int, default=2)

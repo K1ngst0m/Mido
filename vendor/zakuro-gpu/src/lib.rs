@@ -33,6 +33,22 @@ pub use device::{PresentImage, SharedDevice};
 #[cfg(feature = "vulkan")]
 pub use raster::hardware::DisplayTexture;
 
+/// Let the current picture and its audio run ahead of speculative shader
+/// builds. Only call this on a dedicated, asynchronous compiler thread.
+#[cfg(any(feature = "vulkan", feature = "jit"))]
+fn background_compiler() {
+    // Linux tracks niceness per thread. Leave platforms where this can
+    // affect the whole process alone. A denied hint is harmless.
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn nice(increment: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: nice accepts a signed increment and takes no pointers.
+        unsafe { nice(9) };
+    }
+}
+
 /// how the GPU reaches guest memory
 pub trait GpuMemory {
     fn read(&mut self, addr: u32, out: &mut [u8]);
@@ -182,7 +198,12 @@ pub struct DisplayParams<'a> {
 /// Draw-scoped vertex uniform replacements, applied to both presentation passes.
 pub type DrawUniforms = fn(&[u32], &shader::ShaderUnit) -> Option<[(usize, shader::Vec4); 2]>;
 pub type ImmediateTransform = fn(f32, &[u32], &shader::ShaderUnit, &mut [[shader::Vec4; 16]]);
+/// Position and colour for four immediate vertices in the half-rate
+/// presenter's intermediate pass. UVs and the real draw stay untouched.
+pub type QuadMidpoint = fn(&[u32], &shader::ShaderUnit, &[[shader::Vec4; 16]; 4]) -> Option<[[shader::Vec4; 2]; 4]>;
 pub struct Gpu {
+    /// Optional game matcher for quads whose motion is in the attributes.
+    pub quad_midpoint: Option<QuadMidpoint>,
     /// Optional presentation transform, applied to transient attributes only.
     pub draw_uniforms: Option<DrawUniforms>,
     sprites: sprites::Sprites,
@@ -256,6 +277,7 @@ impl Gpu {
             draw_uniforms: None,
             sprites: Default::default(),
             immediate_transform: None,
+            quad_midpoint: None,
             sprite_transform: None,
             pending_jump: None,
             framebuffers: [FramebufferConfig::default(); 2],
@@ -551,6 +573,25 @@ impl Gpu {
         memory.read(output_base, &mut output);
 
         let trace_pixels = std::env::var("ZAKURO_TRACE_PIXELS").is_ok();
+        // The first LCD buffers can be solid while there is no rendered
+        // surface for the hardware transfer yet. Only whole tiles guarantee
+        // that every input pixel is backed, and a partial copy must leave
+        // the other output pixels intact.
+        if !trace_pixels
+            && !input_linear
+            && !output_tiled
+            && (scale_x, scale_y) == (1, 1)
+            && (input_width, input_height) == (output_width, output_height)
+            && whole_tiles
+            && pattern::repeated_pixel(&input, input_bpp)
+        {
+            let mut value = [0; 4];
+            output_format.encode(input_format.decode(&input), &mut value[..output_bpp]);
+            pattern::fill(&mut output, &value[..output_bpp]);
+            memory.write(output_base, &output);
+            self.transfers += 1;
+            return;
+        }
         let mut distinct = std::collections::HashSet::new();
 
         // the input's rows get read from the first, a flip writes them from the output's last row up
@@ -773,6 +814,29 @@ impl Gpu {
         }
     }
 
+    /// Queue the title's common fragment states without blocking the first
+    /// draw. A filtered display uses a second color attachment.
+    #[cfg(feature = "vulkan")]
+    pub fn prewarm_fragments(&mut self, profile: &str, layered: bool) {
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.warm_fragments(profile, layered);
+        }
+    }
+
+    /// Also prepare marked fragment states with the title's usual mesh
+    /// shader. Only hybrid renderers ask for its program and output slots.
+    #[cfg(feature = "vulkan")]
+    pub fn prewarm_mesh(
+        &mut self,
+        profile: &str,
+        layered: bool,
+        load: impl FnOnce() -> Option<(shader::ShaderUnit, [u32; 24])>,
+    ) {
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.warm_mesh(profile, layered, load);
+        }
+    }
+
     #[cfg(feature = "vulkan")]
     pub fn prewarm_display_layers(&mut self) {
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -972,7 +1036,15 @@ impl Gpu {
     #[cfg(feature = "vulkan")]
     pub fn compose_transfers(&mut self) {
         if let Some(hardware) = self.resources.hardware.as_mut() {
-            hardware.compose_transfers();
+            hardware.compose_transfers(false);
+        }
+    }
+
+    /// Keep eager bottom LCDs for compositors that inspect touch artwork.
+    #[cfg(feature = "vulkan")]
+    pub fn compose_top_transfers(&mut self) {
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.compose_transfers(true);
         }
     }
 
@@ -1432,7 +1504,13 @@ impl Gpu {
         });
         #[cfg(not(feature = "vulkan"))]
         let fades: Option<[[f32; 3]; 2]> = None;
-        if fades.is_some() {
+        let midpoint = self.quad_midpoint.and_then(|sample| {
+            if !self.resources.twins() || self.phase_sampling() {
+                return None;
+            }
+            sample(&self.internal, &self.vertex_shader, vertices.as_slice().try_into().ok()?)
+        });
+        if fades.is_some() || midpoint.is_some() {
             self.resources.set_pass(raster::Pass::Twinned);
         }
         raster::draw_immediate(
@@ -1443,7 +1521,21 @@ impl Gpu {
             &mut self.resources,
             &vertices,
         );
-        if let Some(samples) = fades {
+        if let Some(points) = midpoint {
+            if let Some(i) = &mut self.interpolation {
+                i.sampled_quad(self.internal[registers::REG_COLOR_BUFFER_ADDRESS]);
+            }
+            for (v, point) in vertices.iter_mut().zip(points) {
+                [v[0], v[1]] = point;
+            }
+            self.resources.set_pass(raster::Pass::Twin);
+            #[cfg(feature = "vulkan")]
+            if let Some(hardware) = &mut self.resources.hardware {
+                hardware.sample_pass(false, false);
+            }
+            raster::draw_immediate(&self.internal, &self.vertex_shader, &self.geometry_shader, memory, &mut self.resources, &vertices);
+            self.resources.set_pass(raster::Pass::Real);
+        } else if let Some(samples) = fades {
             self.resources.set_pass(raster::Pass::Twin);
             for (_index, [x, y, alpha]) in samples.into_iter().enumerate() {
                 let [left, top, ..] = vertices[0][0];
@@ -2657,6 +2749,35 @@ mod tests {
                 assert_eq!(bits >> (byte * 8) & 0xFF, if mask & (1 << byte) != 0 { 0xFF } else { 0 }, "mask {mask:X}");
             }
         }
+    }
+
+    #[test]
+    fn first_lcd_transfer_preserves_one_different_texel_and_partial_rows() {
+        let mut memory = FlatMemory(vec![0xCC; 0x600]);
+        let mut gpu = Gpu::new();
+        let size = 16 | (8 << 16);
+        let color = [19, 0, 251, 219];
+        for pixel in memory.0[0x100..0x300].chunks_exact_mut(4) {
+            ColorFormat::Rgba8.encode(color, pixel);
+        }
+        let mut expected = [0u8; 3];
+        ColorFormat::Rgb8.encode(color, &mut expected);
+        gpu.display_transfer(&mut memory, 0x100, 0x300, size, size, 1 << 12);
+        assert_eq!(&memory.0[0x300..0x480], expected.repeat(128));
+        // A wider destination has a gap after each copied row.
+        memory.0[0x300..].fill(0xCC);
+        gpu.display_transfer(&mut memory, 0x100, 0x300, size, 24 | (8 << 16), 1 << 12);
+        for row in memory.0[0x300..0x540].chunks_exact(72) {
+            assert_eq!(&row[..48], expected.repeat(16));
+            assert_eq!(&row[48..], &[0xCC; 24]);
+        }
+        // The last alpha value differs. A flipped RGBA transfer must place
+        // this pixel at the right end of the first output row.
+        memory.0[0x2FC] ^= 1;
+        gpu.display_transfer(&mut memory, 0x100, 0x300, size, size, 1);
+        assert_eq!(&memory.0[0x33C..0x340], &memory.0[0x2FC..0x300]);
+        assert_eq!(&memory.0[0x340..0x500], memory.0[0x100..0x104].repeat(112));
+        assert_eq!(gpu.transfers, 3);
     }
 
     #[test]

@@ -20,9 +20,11 @@ use std::thread;
 
 use ash::vk;
 mod bloom;
+mod halve;
 mod depth_scale;
 mod dialogue;
 mod display;
+mod fragments;
 mod staging;
 mod warm;
 
@@ -1014,6 +1016,8 @@ struct Upright {
     image: Image,
     /// Only speculate on a surface previously read by the movie presenter.
     playback_source: bool,
+    /// This particular LCD image was read by a host compositor.
+    sampled: bool,
     batch: u64,
     /// nothing changed the surface since
     current: bool,
@@ -1177,8 +1181,16 @@ struct Texture {
     used: u64,
 }
 
+/// A guest hash identifies the texture, not the picture chosen for it by
+/// the mounted pack. Both caches keep this allocation alive (a weak
+/// reference is enough after upload), so its address cannot be recycled.
+fn material_key(material: &Arc<Material>) -> usize {
+    Arc::as_ptr(material) as usize
+}
+
 /// a texture pack's picture, drawn w/ for every texture it replaces
 struct Replaced {
+    _source: std::sync::Weak<Material>,
     glyphs: Option<Box<dialogue::Metrics>>,
     image: Image,
     bytes: u64,
@@ -1432,6 +1444,7 @@ struct Compiler {
     outstanding: usize,
     /// the pipelines asked for, each only once
     asked: QuickSet<PipelineKey>,
+    predicted: QuickSet<PipelineKey>,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
@@ -1468,7 +1481,7 @@ impl Compiler {
                     .ok()
             })
             .collect();
-        Compiler { queue, made, outstanding: 0, asked: QuickSet::default(), threads }
+        Compiler { queue, made, outstanding: 0, asked: QuickSet::default(), predicted: QuickSet::default(), threads }
     }
 
     /// queues a generic pipeline ahead of the pipelines asked for, unless there are no threads, then it's not made till a draw needs it
@@ -1533,6 +1546,7 @@ fn compile(
     dynamic: Dynamic,
     depth_format: vk::Format,
 ) {
+    crate::background_compiler();
     let (queue, ready) = jobs;
     let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
@@ -1883,6 +1897,7 @@ pub struct Hardware {
     last_pipeline: Option<(PipelineKey, vk::Pipeline)>,
     /// Matching glow for the interpolated presentation samples.
     bloom: bloom::Bloom,
+    halves: halve::Halves,
     /// made the first time a display transfer runs here
     transfer: Option<Compute>,
     /// made the first time a texture gets read out of a depth buffer, w/ where the samples go on the way
@@ -1914,8 +1929,8 @@ pub struct Hardware {
     textures: QuickMap<usize, Texture>,
     /// textures copied from surfaces, by what they are
     copies: QuickMap<DrawnTexture, Copied>,
-    /// texture pack pictures, by the hash of the textures they replace
-    replaced: HashMap<u64, Replaced>,
+    /// texture pack pictures, by the material selected for a draw
+    replaced: HashMap<usize, Replaced>,
     /// the bytes those take, and how many they may, half the GPU's memory
     replaced_bytes: u64,
     replaced_budget: u64,
@@ -1928,8 +1943,8 @@ pub struct Hardware {
     staged: Vec<(u64, Buffer)>,
     preparing: Vec<staging::Pending>,
     uploader: Option<staging::Worker>,
-    /// pictures asked for and not uploaded yet, by hash, w/ the batch they were last asked for in
-    waiting: HashMap<u64, (Arc<Material>, u64)>,
+    /// pictures asked for and not uploaded yet, by material, w/ the batch they were last asked for in
+    waiting: HashMap<usize, (Arc<Material>, u64)>,
     /// the batch pictures are read and uploaded again from, after the GPU
     /// had no memory for one
     replacing_from: u64,
@@ -2195,6 +2210,7 @@ impl Hardware {
                 pipelines: QuickMap::default(),
                 last_pipeline: None,
                 bloom: bloom::Bloom::default(),
+                halves: halve::Halves::default(),
                 transfer: None,
                 depth: None,
                 depth_scale: None,
@@ -2947,6 +2963,7 @@ impl Hardware {
     /// draws in between pictures into twins of the surfaces from now on, for frame interpolation, or stops, the twins no longer different
     pub(crate) fn set_twins(&mut self, twins: bool) {
         self.bloom.chain = None;
+        self.halves.current = None;
         if !twins {
             // what waits for them goes first, it may draw into them
             if self.recording {
@@ -3074,6 +3091,41 @@ impl Hardware {
     }
 
     /// copies a guest buffer's bytes into its surface
+    fn clear_solid(&mut self, image: vk::Image, kind: Kind, pixel: &[u8]) {
+        // safe bc we're recording, outside rendering, on an image in the general layout that allows transfers into it
+        unsafe {
+            match kind {
+                Kind::Color(format) => {
+                    let rgba = format.decode(pixel);
+                    let color = vk::ClearColorValue { float32: rgba.map(|c| c as f32 / 255.0) };
+                    let range = [vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::COLOR)
+                        .level_count(1)
+                        .layer_count(1)];
+                    self.unfenced = true;
+                    self.device.cmd_clear_color_image(self.commands, image, vk::ImageLayout::GENERAL, &color, &range);
+                }
+                Kind::Depth(sample) => {
+                    let (depth, stencil) = match sample {
+                        2 => {
+                            let d16 = u16::from_le_bytes([pixel[0], pixel[1]]) as u64;
+                            (((d16 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)
+                        }
+                        3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
+                        _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
+                    };
+                    let value = vk::ClearDepthStencilValue { depth: float_depth(depth), stencil };
+                    let range = [vk::ImageSubresourceRange::default()
+                        .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+                        .level_count(1)
+                        .layer_count(1)];
+                    self.unfenced = true;
+                    self.device.cmd_clear_depth_stencil_image(self.commands, image, vk::ImageLayout::GENERAL, &value, &range);
+                }
+            }
+        }
+    }
+
     fn upload(&mut self, index: usize, bytes: &[u8], skip: u32) -> Result<(), String> {
         self.end_rendering();
         // what drew into or cleared the surface's image in this batch comes first, the copy can go straight into the image it draws in
@@ -3100,21 +3152,12 @@ impl Hardware {
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
                 .image_extent(extent)
         };
+        // All samples of a solid attachment have the same value at any
+        // scale. Clear the render image directly, bypassing both staging and
+        // the driver's first scaling blit. The native image is scratch.
+        let solid = skip == 0 && crate::pattern::repeated_pixel(bytes, kind.bytes() as usize);
         match kind {
-            Kind::Color(format) if repeated_pixel(bytes, format.bytes_per_pixel()) => {
-                // New render targets can already have a solid initial value.
-                // Verify the full buffer, including alpha and row padding.
-                let rgba = format.decode(bytes);
-                let color = vk::ClearColorValue { float32: rgba.map(|c| c as f32 / 255.0) };
-                let range = [vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::COLOR)
-                    .level_count(1)
-                    .layer_count(1)];
-                self.unfenced = true;
-                // As for a normal upload, the image is a transfer destination
-                // in GENERAL and the barrier above orders prior attachment writes.
-                unsafe { self.device.cmd_clear_color_image(self.commands, image, vk::ImageLayout::GENERAL, &color, &range) };
-            }
+            _ if solid => self.clear_solid(self.surfaces[index].image.image, kind, bytes),
             Kind::Color(format) => {
                 debug_assert!(skip == 0 || (skip < width && tiled && (width | height | skip) & 7 == 0));
                 let pitch = width - skip;
@@ -3207,7 +3250,7 @@ impl Hardware {
                 }
             }
         }
-        if self.scale > 1 {
+        if self.scale > 1 && !solid {
             self.barrier();
             self.blit(index, true, skip);
         }
@@ -3318,8 +3361,8 @@ impl Hardware {
     /// uploaded once it's been read, none till then, or while the pictures take most of the room they may,
     /// the texture drawing as is meanwhile
     fn replacement(&mut self, material: &Arc<Material>, size: (u32, u32)) -> Option<(vk::ImageView, u32)> {
-        let (hash, batch) = (material.hash(), self.batch);
-        if let Some(replaced) = self.replaced.get_mut(&hash) {
+        let (key, batch) = (material_key(material), self.batch);
+        if let Some(replaced) = self.replaced.get_mut(&key) {
             replaced.used = batch;
             return Some((replaced.image.view, replaced.smallest(size)));
         }
@@ -3327,7 +3370,7 @@ impl Hardware {
             return None;
         }
         // read meanwhile, uploaded in a batch w/ room for it
-        self.waiting.entry(hash).or_insert_with(|| (material.clone(), batch)).1 = batch;
+        self.waiting.entry(key).or_insert_with(|| (material.clone(), batch)).1 = batch;
         // as fine as the GPU draws the biggest textures, 1024 texels across
         let kept = (1024 * self.scale).next_power_of_two().max(4096).min(self.max_image_size);
         let picture = material.picture(kept)?;
@@ -3336,7 +3379,7 @@ impl Hardware {
         if width > self.max_image_size || height > self.max_image_size || bytes > self.replaced_budget {
             log::warn!("a texture pack picture, {width}x{height}, is more than the GPU takes");
             material.refuse();
-            self.waiting.remove(&hash);
+            self.waiting.remove(&key);
             return None;
         }
         let (spent, uploaded) = self.replacing;
@@ -3352,12 +3395,15 @@ impl Hardware {
             Ok(image) => {
                 // the GPU's copy is the one kept, read again if it goes
                 material.release();
-                self.waiting.remove(&hash);
+                self.waiting.remove(&key);
                 self.replaced_bytes += bytes;
-                let glyphs = self.dialogue.measure(hash, &picture);
-                let replaced = Replaced { image, bytes, used: batch, width, height, glyphs, levels: picture.levels.len() as u32 };
+                let glyphs = self.dialogue.measure(material.hash(), &picture);
+                let replaced = Replaced {
+                    _source: Arc::downgrade(material),
+                    image, bytes, used: batch, width, height, glyphs, levels: picture.levels.len() as u32,
+                };
                 let found = (replaced.image.view, replaced.smallest(size));
-                self.replaced.insert(hash, replaced);
+                self.replaced.insert(key, replaced);
                 Some(found)
             }
             Err(error) => {
@@ -3598,7 +3644,9 @@ impl Hardware {
             self.last_pipeline = Some((key, pipeline));
             return Ok(Some((pipeline, key.vertex)));
         }
+        self.compiler.prioritize_fragment(key);
         if !translating && self.compiler.asked.insert(key) {
+            fragments::log_key(&key);
             if let Some(pipeline) = self.cached(key) {
                 return Ok(Some((pipeline, key.vertex)));
             }
@@ -3707,38 +3755,7 @@ impl Hardware {
             // The attachment store may still be in flight when a fill
             // immediately reuses the same image as a transfer destination.
             self.barrier();
-            // safe bc we're recording, outside rendering, on an image in the general layout that allows transfers into it
-            unsafe {
-                match kind {
-                    Kind::Color(format) => {
-                        let rgba = format.decode(&pixel);
-                        let color = vk::ClearColorValue { float32: rgba.map(|c| c as f32 / 255.0) };
-                        let range = [vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .level_count(1)
-                            .layer_count(1)];
-                        self.unfenced = true;
-                        self.device.cmd_clear_color_image(self.commands, image, vk::ImageLayout::GENERAL, &color, &range);
-                    }
-                    Kind::Depth(sample) => {
-                        let (depth, stencil) = match sample {
-                            2 => {
-                                let d16 = u16::from_le_bytes([pixel[0], pixel[1]]) as u64;
-                                (((d16 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0)
-                            }
-                            3 => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), 0),
-                            _ => (u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]), pixel[3] as u32),
-                        };
-                        let value = vk::ClearDepthStencilValue { depth: float_depth(depth), stencil };
-                        let range = [vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
-                            .level_count(1)
-                            .layer_count(1)];
-                        self.unfenced = true;
-                        self.device.cmd_clear_depth_stencil_image(self.commands, image, vk::ImageLayout::GENERAL, &value, &range);
-                    }
-                }
-            }
+            self.clear_solid(image, kind, &pixel);
             self.uploads = true;
             let surface = &mut self.surfaces[index];
             // the pixel stands in for the bytes instead of a copy of them, and is all of it in between too
@@ -3960,6 +3977,25 @@ impl Hardware {
         }
     }
 
+    fn translation_module(&mut self, words: &[u32], source: &str) -> Option<vk::ShaderModule> {
+        if let Some(&module) = self.modules.get(source) {
+            return Some(module);
+        }
+        let info = vk::ShaderModuleCreateInfo::default().code(words);
+        // SAFETY: naga generated and validated the SPIR-V. The modules
+        // map keeps it alive through all outstanding compilations.
+        match unsafe { self.device.create_shader_module(&info, None) } {
+            Ok(module) => {
+                self.modules.insert(source.to_owned(), module);
+                Some(module)
+            }
+            Err(error) => {
+                log::warn!("could not create a translated program's module, {error}, interpreting it");
+                None
+            }
+        }
+    }
+
     fn take(&mut self, made: Made) {
         // a translation may have come in or gone back to the interpreter
         self.last_translation = None;
@@ -3967,28 +4003,26 @@ impl Hardware {
             Made::Warmed(key, result) => {
                 if let Ok(compiled) = result {
                     if !self.translated.contains_key(&key) {
+                        // Only create pipelines here. The translation is
+                        // selected after Warm::request compares the live
+                        // program and all operands at the first draw.
+                        if let Some((_, keys)) = self.warm.mesh.take_if(|(k, _)| *k == key) {
+                            if let Some(module) = self.translation_module(&compiled.0, &compiled.1) {
+                                self.compiler.predict_keys(keys.into_iter().map(|mut hint| {
+                                    hint.vertex = VertexStage::Translated(module);
+                                    hint.fragment[28] |= 2;
+                                    hint
+                                }), module);
+                            }
+                        }
                         self.warm.completed(key, compiled);
                     }
                 }
             }
             Made::Translated(key, Ok((words, source))) => {
-                let module = match self.modules.get(&source) {
-                    Some(&module) => module,
-                    None => {
-                        let info = vk::ShaderModuleCreateInfo::default().code(&words);
-                        // safe bc the words are SPIR-V naga made and validated
-                        match unsafe { self.device.create_shader_module(&info, None) } {
-                            Ok(module) => {
-                                self.modules.insert(source, module);
-                                module
-                            }
-                            Err(error) => {
-                                log::warn!("could not create a translated program's module, {error}, interpreting it");
-                                self.translated.insert(key, Translation::Failed);
-                                return;
-                            }
-                        }
-                    }
+                let Some(module) = self.translation_module(&words, &source) else {
+                    self.translated.insert(key, Translation::Failed);
+                    return;
                 };
                 self.translated.insert(key, Translation::Done(module));
             }
@@ -4324,15 +4358,15 @@ impl Hardware {
         // only the bits the shader reads, so draws that differ elsewhere share a pipeline
         let mut fragment = [0u32; FRAGMENT_CONSTANTS];
         for (i, base) in STAGE_REGISTERS.into_iter().enumerate() {
-            fragment[i] = r[base] & 0x0FFF_0FFF;
-            fragment[6 + i] = r[base + 1] & 0x0077_7FFF;
-            fragment[12 + i] = r[base + 2] & 0x000F_000F;
-            fragment[18 + i] = r[base + 4] & 0x0003_0003;
+            fragment[i] = r[base] & fragments::MASKS[0];
+            fragment[6 + i] = r[base + 1] & fragments::MASKS[1];
+            fragment[12 + i] = r[base + 2] & fragments::MASKS[2];
+            fragment[18 + i] = r[base + 4] & fragments::MASKS[3];
         }
-        fragment[24] = r[REG_UPDATE_BUFFER] & 0xFF00;
-        fragment[25] = texture_config & 0x2707;
+        fragment[24] = r[REG_UPDATE_BUFFER] & fragments::MASKS[4];
+        fragment[25] = texture_config & fragments::MASKS[5];
         fragment[26] = draw.lighting.is_some() as u32;
-        fragment[27] = r[REG_ALPHA_TEST] & 0x71;
+        fragment[27] = r[REG_ALPHA_TEST] & fragments::MASKS[7];
         fragment[28] = depth_flags | ((writes_depth as u32) * WRITES_DEPTH);
         // what stands in for a translated program's pipeline (the interpreter) has the program staged and bound anyway
         // what's dynamic gets set below instead of held by the pipeline
@@ -4480,8 +4514,15 @@ impl Hardware {
         for (unit, bound) in draw.textures.iter().enumerate() {
             match bound {
                 Some(bound) => {
-                    let filtering = match bound.drawn {
-                        Some(drawn) => {
+                    let glow = bound.drawn.as_ref().and_then(|t| self.glow_image(t));
+                    let mut original = None;
+                    let filtering = match (bound.drawn, glow) {
+                        (_, Some(mip)) => {
+                            (views[unit], twin_views[unit], extra_views[unit]) = (mip.view, mip.view, mip.view);
+                            original = Some(mip.image);
+                            Filtering::of(bound)
+                        }
+                        (Some(drawn), None) => {
                             if real {
                                 views[unit] = self.copy_texture(&drawn, bound, false)?;
                             }
@@ -4495,16 +4536,12 @@ impl Hardware {
                             }
                             Filtering::of(bound)
                         }
-                        None => {
+                        (None, None) => {
                             let (view, picture) = self.texture(bound)?;
                             (views[unit], twin_views[unit], extra_views[unit]) = (view, view, view);
-                            if let Some(chain) = bloom.filter(|_| {
-                                unit == 0 && picture.is_none() && (bound.width, bound.height, bound.levels) == (64, 64, 1)
-                            }) {
-                                if let Some([early, late]) = self.bloom_views(chain, bound)? {
-                                    twin_views[unit] = early;
-                                    extra_views[unit] = late;
-                                }
+                            if bloom.is_some() && unit == 0 && picture.is_none() && (bound.width, bound.height, bound.levels) == (64, 64, 1) {
+                                let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
+                                original = self.textures.get(&key).map(|texture| texture.image.image);
                             }
                             match picture {
                                 Some(smallest) => Filtering::picture(bound, smallest),
@@ -4512,6 +4549,12 @@ impl Hardware {
                             }
                         }
                     };
+                    if let (Some(chain), Some(original), 0) = (bloom, original, unit) {
+                        if let Some([early, late]) = self.bloom_views(chain, original)? {
+                            twin_views[unit] = early;
+                            extra_views[unit] = late;
+                        }
+                    }
                     let anisotropic = self.af > 1.0
                         && !ortho
                         && bound.drawn.is_none()
@@ -4892,6 +4935,8 @@ impl Hardware {
     /// drops what the GPU drew that guest memory lacks, memory having been put back like a save state had it,
     /// each buffer takes memory's bytes at its next use
     pub(crate) fn forget(&mut self) {
+        self.bloom.chain = None;
+        self.halves.current = None;
         // the heap starts over b4 the next draw
         self.arrays.clear();
         self.heap_used = HEAP_SIZE;
@@ -4946,6 +4991,12 @@ impl Hardware {
     pub(crate) fn display_transfer<M: GpuMemory>(&mut self, memory: &mut M, transfer: &Transfer) -> Result<bool, String> {
         let t = transfer;
         self.bloom.chain = self.bloom.chain.and_then(|chain| chain.next(t));
+        if let Some(chain) = self.bloom.chain {
+            if self.halve_in_place(memory, chain.source, t)? {
+                return Ok(true);
+            }
+        }
+        self.halves.current = None;
         let input_kind = Kind::Color(t.input_format);
         let output_kind = Kind::Color(t.output_format);
         let output_size = (t.output_width, t.output_height);
@@ -5065,7 +5116,8 @@ impl Hardware {
         if !self.direct {
             self.capture(target)?;
         }
-        if self.direct && self.display.composed && !self.display.playing {
+        let eligible = !self.display.top_only || matches!(t.copy, (240, 400) | (400, 240));
+        if self.direct && self.display.composed && eligible && !self.display.playing {
             self.surfaces[target].pending_screen = Some((self.batch, twinned));
             self.surfaces[target].extra_batch = extra.then_some((self.batch, self.third));
         } else {
@@ -5083,6 +5135,7 @@ impl Hardware {
     /// on the CPU each one waited on the GPU, wrote the buffer back and sent the texture up again, ouch
     pub(crate) fn texture_copy<M: GpuMemory>(&mut self, memory: &mut M, copy: &TileCopy) -> Result<bool, String> {
         self.bloom.chain = None;
+        self.halves.current = None;
         let c = copy;
         // where in a buffer it reads, when it's whole tiles from the same place in each row of tiles into lines of tiles
         // as wide, x and the width in pixels, y and the rows in rows of memory from the buffer's start, then the output's width
@@ -5203,7 +5256,7 @@ impl Hardware {
             self.surfaces[target].twin_changed();
         }
         self.uploads = true;
-        if twinned && (copy_width, rows, out_width) == (480, 400, 512) && kind == Kind::Color(ColorFormat::Rgb565) {
+        if (twinned || self.halves.pipeline.is_some()) && (copy_width, rows, out_width) == (480, 400, 512) && kind == Kind::Color(ColorFormat::Rgb565) {
             self.bloom.chain = Some(bloom::Chain::start(target, self.surfaces[target].twin_generation, c.output));
         }
         self.surfaces[target].drew((0, rows));
@@ -5277,8 +5330,15 @@ impl Hardware {
             .max_by_key(|&(i, row)| (row + texture.height <= self.surfaces[i].height, newest(&self.surfaces[i], (row, row + texture.height))))
     }
 
+    pub(crate) fn holds_glow(&self, texture: &DrawnTexture) -> bool {
+        self.bloom.chain.is_some() && self.glow_image(texture).is_some()
+    }
+
     /// Number of leading texture rows supplied by the GPU surface.
     pub(crate) fn covered_rows(&self, texture: &DrawnTexture) -> u32 {
+        if self.holds_glow(texture) {
+            return texture.height;
+        }
         self.texture_source(texture).map_or(0, |(i, row)| (self.surfaces[i].height - row).min(texture.height))
     }
 
@@ -5627,7 +5687,7 @@ impl Hardware {
             let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
             self.end_rendering();
             let image = self.image(width, height, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
-            let upright = Some(Upright { image, batch: 0, current: false, playback_source: false });
+            let upright = Some(Upright { image, batch: 0, current: false, playback_source: false, sampled: false });
             match twin {
                 true => self.surfaces[index].twin_upright = upright,
                 false => self.surfaces[index].upright = upright,
@@ -5673,6 +5733,18 @@ impl Hardware {
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        // A split presenter reads the lower LCD while the main scene
+        // stays on the GPU. Prepare only pictures it has actually requested,
+        // tracking the real and interpolated views independently.
+        if self.display.top_only && !self.display.playing && upright.sampled && surface.pending_screen.is_none()
+            && (surface.width, surface.height) == (240, 320) && self.scale <= 4
+        {
+            let (image, view) = (upright.image.image, upright.image.view);
+            if let Err(error) = self.queue_lower(image, view) {
+                log::debug!("skipping lower LCD readback: {error}");
+            }
+            return Ok(());
         }
         // Start the lossless movie check in the transfer batch. The
         // front buffer may not be selected until a later guest refresh.
@@ -5725,6 +5797,9 @@ impl Hardware {
         if movie && !twin {
             upright.playback_source = true;
         }
+        if self.display.top_only && !movie && crop && screen.rows == (0, 320) && screen.columns == 240 {
+            upright.sampled = true;
+        }
         let batch = upright.batch;
         let (image, view) = (upright.image.image, upright.image.view);
         // A landscape image stores the screen's buffer rows as columns.
@@ -5755,29 +5830,25 @@ impl Hardware {
                 return Ok((data, count));
             }
         }
-        self.reserve_output(u64::from(width * height * 4))?;
-        let dst = self.display.output.as_ref().unwrap().buffer;
-        self.begin()?;
-        self.end_rendering();
-        self.unfenced = true;
-        self.barrier();
-        let region = vk::BufferImageCopy::default()
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-            .image_offset(offset)
-            .image_extent(vk::Extent3D { width, height, depth: 1 });
-        let to_host = [vk::MemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
-            .dst_access_mask(vk::AccessFlags2::HOST_READ)];
-        // safe bc we're recording, outside rendering, into a buffer the image fits
-        unsafe {
-            self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, dst, &[region]);
-            self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
-        }
-        self.submit()?;
-        self.wait()?;
-        let buffer = self.display.output.as_ref().unwrap();
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        let queued = if first == 0 && count == rows && columns == row_pixels {
+            self.display.lower.iter().rposition(|(id, submitted, buf)| *id == view && *submitted == batch && buf.size >= bytes)
+        } else {
+            None
+        };
+        let buffer = if let Some(i) = queued {
+            self.wait_for(batch)?;
+            &self.display.lower[i].2
+        } else {
+            self.reserve_output(bytes)?;
+            let dst = self.display.output.as_ref().unwrap().buffer;
+            self.begin()?;
+            self.end_rendering();
+            self.copy_upright(image, dst, offset, width, height);
+            self.submit()?;
+            self.wait()?;
+            self.display.output.as_ref().unwrap()
+        };
         // The fence has retired. The slice borrows the device exclusively
         // until the caller finishes sampling it, including any SDL upload.
         unsafe {
@@ -6084,9 +6155,10 @@ impl Hardware {
         }
     }
 
-    /// A successful display transfer closes the batch recorded in ScreenRef.
+    /// A transfer to the LCD closes the batch recorded in ScreenRef. An
+    /// in-place mip is still recording and must not publish the previous LCD.
     pub(crate) fn last_submission(&self) -> Option<u64> {
-        self.batch.checked_sub(1)
+        if self.recording { None } else { self.batch.checked_sub(1) }
     }
 
     /// hands the batch being recorded to the GPU w/o waiting for it
@@ -6176,18 +6248,18 @@ impl Hardware {
         if !self.crowded() {
             return;
         }
-        let mut idle: Vec<(u64, u64)> = self
+        let mut idle: Vec<(u64, usize)> = self
             .replaced
             .iter()
             .filter(|(_, replaced)| batch - replaced.used > REPLACED_IDLE)
-            .map(|(&hash, replaced)| (replaced.used, hash))
+            .map(|(&key, replaced)| (replaced.used, key))
             .collect();
         idle.sort_unstable();
-        for (_, hash) in idle {
+        for (_, key) in idle {
             if self.replaced_bytes <= self.replaced_budget / 4 * 3 && self.replaced.len() <= self.replaced_most / 4 * 3 {
                 break;
             }
-            if let Some(replaced) = self.replaced.remove(&hash) {
+            if let Some(replaced) = self.replaced.remove(&key) {
                 self.destroy_image(&replaced.image);
                 self.replaced_bytes -= replaced.bytes;
             }
@@ -6566,7 +6638,7 @@ impl Drop for Hardware {
                     self.destroy_image(image);
                 }
             }
-            for image in self.bloom.images.iter().flatten() {
+            for image in self.bloom.images.iter().chain(&self.halves.images).flatten() {
                 self.destroy_image(image);
             }
             self.destroy_image(&self.blank);
@@ -6577,13 +6649,13 @@ impl Drop for Hardware {
                 self.device.destroy_buffer(buffer.buffer, None);
                 self.device.free_memory(buffer.memory, None);
             }
-            for (_, _, buffer) in &self.display.movies {
+            for (_, _, buffer) in self.display.movies.iter().chain(&self.display.lower) {
                 self.destroy_buffer(buffer);
             }
             for buffer in [&self.display.ui, &self.display.output, &self.display.reduced].into_iter().flatten() {
                 self.destroy_buffer(buffer);
             }
-            for compute in [&self.display.movie, &self.display.grid, &self.display.compose, &self.display.direct[0], &self.display.direct[1], &self.transfer, &self.bloom.pipeline, &self.depth, &self.depth_scale, &self.upright, &self.upright_image]
+            for compute in [&self.display.movie, &self.display.grid, &self.display.compose, &self.display.direct[0], &self.display.direct[1], &self.transfer, &self.bloom.pipeline, &self.halves.pipeline, &self.depth, &self.depth_scale, &self.upright, &self.upright_image]
                 .into_iter()
                 .flatten()
             {
@@ -6664,10 +6736,6 @@ fn logic_op(op: LogicOp) -> vk::LogicOp {
         LogicOp::OrReverse => vk::LogicOp::OR_REVERSE,
         LogicOp::OrInverted => vk::LogicOp::OR_INVERTED,
     }
-}
-
-fn repeated_pixel(bytes: &[u8], bpp: usize) -> bool {
-    bytes.len() >= bpp && bytes[bpp..] == bytes[..bytes.len() - bpp]
 }
 
 /// Expand only one row in cached memory, then stream it straight to
@@ -6942,6 +7010,113 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) struct Vram(pub(super) Vec<u8>);
+
+    impl GpuMemory for Vram {
+        fn read(&mut self, at: u32, out: &mut [u8]) {
+            out.copy_from_slice(self.slice(at, out.len()).unwrap());
+        }
+
+        fn write(&mut self, at: u32, data: &[u8]) {
+            self.0[at as usize..][..data.len()].copy_from_slice(data);
+        }
+
+        fn slice(&mut self, at: u32, len: usize) -> Option<&[u8]> {
+            self.0.get(at as usize..)?.get(..len)
+        }
+    }
+
+    #[test]
+    fn solid_uploads_preserve_alpha_depth_and_stencil_at_every_scale() {
+        for scale in 1..=4 {
+            let Ok(mut gpu) = Hardware::new() else { return };
+            gpu.set_scale(scale);
+            let mut mem = Vram(vec![0; 0x4000]);
+            for (slot, (kind, pixel)) in [
+                (Kind::Color(ColorFormat::Rgba8), [37, 0, 222, 121]),
+                (Kind::Color(ColorFormat::Rgb565), [23, 208, 0, 0]),
+                (Kind::Color(ColorFormat::Rgb8), [67, 42, 12, 0]),
+                (Kind::Depth(2), [63, 165, 0, 0]),
+                (Kind::Depth(3), [23, 79, 240, 0]),
+                (Kind::Depth(4), [0, 0, 0, 131]),
+                (Kind::Depth(4), [255, 255, 255, 73]),
+            ].into_iter().enumerate() {
+                let addr = slot * 1024;
+                let mut expected = pixel[..kind.bytes() as usize].repeat(16 * 16);
+                // The final byte can be stencil or colour. Even a single
+                // difference must force the regular upload.
+                for change in [0, 1, 1] {
+                    *expected.last_mut().unwrap() ^= change;
+                    gpu.begin().unwrap();
+                    let index = gpu.surface(&mut mem, addr as u32, (16, 16), kind, true, SurfaceRead::All).unwrap();
+                    gpu.upload(index, &expected, 0).unwrap();
+                    gpu.surfaces[index].changed();
+                    gpu.flush(&mut mem).unwrap();
+                    let got = &mem.0[addr..][..expected.len()];
+                    if let Some(i) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+                        panic!("scale {scale}, {kind:?}, byte {i}: got {} expected {}", got[i], expected[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_sources_are_independent_before_and_after_upload() {
+        use crate::pack::{texture_id, Pack};
+        use crate::texture::TextureFormat;
+
+        let Ok(mut gpu) = Hardware::new() else { return };
+        let dir = std::env::temp_dir().join(format!("zakuro-remount-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = [42; 256];
+        let hash = texture_id(&data);
+        let mount = |name: &str, byte: u8| {
+            let root = dir.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            let path = root.join(format!("tex1_8x8_{hash:016X}_0.png"));
+            let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), 8, 8);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.write_header().unwrap().write_image_data(&[byte; 256]).unwrap();
+            Pack::open(&root).unwrap()
+        };
+        let get = |pack: &Pack| pack.find(&data, TextureFormat::Rgba8, 8, 8, &mut Vec::new()).unwrap();
+        let (first, second) = (mount("first", 13), mount("second", 31));
+        let (a, b) = (get(&first), get(&second));
+        assert_eq!((a.hash(), b.hash()), (hash, hash));
+        for m in [&a, &b] {
+            assert!(gpu.replacement(m, (8, 8)).is_none());
+        }
+        assert_eq!(gpu.waiting.len(), 2);
+        for m in [&a, &b] {
+            let start = std::time::Instant::now();
+            while m.picture(4096).is_none() {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                thread::yield_now();
+            }
+        }
+        let view = gpu.replacement(&a, (8, 8)).unwrap();
+        assert_eq!(gpu.waiting.len(), 1);
+        // Give the second upload a full batch budget even on a slow driver.
+        gpu.submit().unwrap();
+        gpu.begin().unwrap();
+        assert_ne!(gpu.replacement(&b, (8, 8)).unwrap(), view);
+        assert!(gpu.waiting.is_empty());
+        assert_eq!(gpu.replacement(&get(&first), (8, 8)).unwrap(), view);
+        assert_eq!(gpu.replaced.len(), 2);
+        assert_eq!((first.counts(), second.counts()), ((1, 1), (1, 1)));
+        gpu.submit().unwrap();
+        gpu.replaced_most = 1;
+        gpu.let_go_of_pictures();
+        assert_eq!(gpu.replaced.len(), 2);
+        gpu.wait().unwrap();
+        gpu.batch += REPLACED_IDLE;
+        gpu.let_go_of_pictures();
+        assert!(gpu.replaced.is_empty());
+        assert_eq!(gpu.replaced_bytes, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn mesh_shading_keeps_cpu_lookahead_for_startup_and_compilation() {
