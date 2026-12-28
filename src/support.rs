@@ -1,5 +1,6 @@
 //! Small, local startup reports. Record only known fields. Never serialize argv,
 //! dynamic error messages, game data, or file paths supplied by the caller.
+pub mod diagnostics;
 use std::{
     fs::{self, File},
     io::Write,
@@ -76,6 +77,12 @@ fn abnormal_startup_and_opening_can_recover_on_the_next_launch() {
 }
 const LIMIT: usize = 32 * 1024;
 
+fn archive(dir: &Path, game: &str, log: &Path) -> PathBuf {
+    dir.join("diagnostics").join(format!(
+        "{game}-{}.zip",
+        log.file_stem().unwrap().to_string_lossy()
+    ))
+}
 fn root(game: &str) -> Option<PathBuf> {
     Some(
         crate::profile::data_root()?
@@ -84,7 +91,7 @@ fn root(game: &str) -> Option<PathBuf> {
             .join(game),
     )
 }
-fn start(dir: &Path, interactive: bool) -> Option<PathBuf> {
+fn start(dir: &Path, interactive: bool, game: &str) -> Option<PathBuf> {
     fs::create_dir_all(dir).ok()?;
     let mut logs = fs::read_dir(dir)
         .ok()?
@@ -121,6 +128,15 @@ fn start(dir: &Path, interactive: bool) -> Option<PathBuf> {
                             || line == "interrupted"
                     }) {
                         let _ = writeln!(previous, "interrupted");
+                        if report.lines().any(|l| l == "diagnostics active") {
+                            let path = archive(dir, game, last);
+                            if path.is_file() {
+                                eprintln!("Interrupted diagnostic ZIP: {}", path.display());
+                                if interactive {
+                                    reveal(&dir.join("diagnostics"));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -129,7 +145,9 @@ fn start(dir: &Path, interactive: bool) -> Option<PathBuf> {
     for p in logs.iter().take(logs.len().saturating_sub(9)) {
         if let Ok(f) = File::open(p) {
             if f.try_lock().is_ok() {
-                let _ = fs::remove_file(p);
+                if fs::remove_file(p).is_ok() {
+                    let _ = fs::remove_file(archive(dir, game, p));
+                }
             }
         }
     }
@@ -144,6 +162,7 @@ fn start(dir: &Path, interactive: bool) -> Option<PathBuf> {
     Some(p)
 }
 fn append(text: &str, terminal: bool) {
+    diagnostics::record(text, terminal);
     if let Some(mut guard) = REPORT.get().and_then(|m| m.try_lock().ok()) {
         let (f, len) = &mut *guard;
         if *len + text.len() + 1 <= if terminal { LIMIT } else { LIMIT - 4096 } {
@@ -286,7 +305,20 @@ pub fn run(game: &'static str, version: &str, f: impl FnOnce() -> crate::Result<
         return;
     }
     let display = interactive();
-    let report = dir.as_deref().and_then(|d| start(d, display));
+    let report = dir.as_deref().and_then(|d| start(d, display, game));
+    let diagnose = std::env::args_os().skip(1).any(|a| a == "--diagnose")
+        && !std::env::args_os().any(|a| a == "--help" || a == "-h");
+    if diagnose
+        && !report
+            .as_deref()
+            .is_some_and(|p| diagnostics::begin(game, p).is_ok())
+    {
+        let msg = "Could not start diagnostics. Check free space and write access to the local reports folder.";
+        eprintln!("{msg}");
+        if display {
+            dialog(game, msg, None);
+        }
+    }
     if report.is_some() {
         let old = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |p| {
@@ -300,6 +332,7 @@ pub fn run(game: &'static str, version: &str, f: impl FnOnce() -> crate::Result<
                 &std::backtrace::Backtrace::force_capture().to_string(),
             ));
             append(&entry, true);
+            diagnostics::finish(display);
             old(p)
         }));
     }
@@ -314,12 +347,19 @@ pub fn run(game: &'static str, version: &str, f: impl FnOnce() -> crate::Result<
         ),
         false,
     );
+    if diagnostics::enabled() {
+        stage("diagnostics active");
+    }
     stage("parse options");
     match f() {
-        Ok(()) => append("finished", true),
+        Ok(()) => {
+            append("finished", true);
+            diagnostics::finish(display || std::env::args_os().any(|a| a == "--prepare"));
+        }
         Err(e) => {
             eprintln!("{game}: {e}");
             append(&format!("failed: {}", diagnosis(&e.to_string())), true);
+            diagnostics::finish(display || std::env::args_os().any(|a| a == "--prepare"));
             if display {
                 dialog(game, &e.to_string(), report.as_deref());
             }

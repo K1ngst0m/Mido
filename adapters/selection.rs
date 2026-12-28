@@ -112,6 +112,26 @@ impl Selection {
             })
             .collect()
     }
+    fn enabled_count(&self) -> usize {
+        self.packages
+            .iter()
+            .filter(|id| {
+                self.loaded.as_ref().map_or_else(
+                    || !self.original.disabled.contains(*id),
+                    |active| active.contains(*id),
+                )
+            })
+            .count()
+    }
+    pub fn diagnose(&self) {
+        if ::mido::support::diagnostics::enabled() {
+            ::mido::support::diagnostics::facts(&[
+                ("mod_packages", self.packages.len() as u64),
+                ("mod_packages_enabled", self.enabled_count() as u64),
+                ("mod_load_failed", self.failure.is_some() as u64),
+            ]);
+        }
+    }
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
     }
@@ -131,16 +151,7 @@ impl Selection {
         if count == 0 {
             return crate::i18n::NO_PACKAGES.into();
         }
-        let enabled = self
-            .packages
-            .iter()
-            .filter(|id| {
-                self.loaded.as_ref().map_or_else(
-                    || !self.original.disabled.contains(*id),
-                    |active| active.contains(*id),
-                )
-            })
-            .count();
+        let enabled = self.enabled_count();
         format!("{enabled} / {count}")
     }
     pub fn reset(&mut self) {

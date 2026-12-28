@@ -51,6 +51,7 @@ sdl3 = "0.23"
 log.workspace = true
 sha2 = "0.10"
 tempfile = "3"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 
 zakuro-fs.workspace = true
 serde.workspace = true
