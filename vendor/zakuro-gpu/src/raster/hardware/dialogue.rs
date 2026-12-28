@@ -9,6 +9,8 @@ use std::collections::HashMap;
 pub(crate) struct Layout {
     pub(crate) sheets: &'static [DialogueSheet],
     last: Option<Pen>,
+    // The first copy of each letter placed in this list.
+    placed: Vec<Pen>,
     twin: Adjustment,
 }
 
@@ -103,6 +105,7 @@ pub(super) struct Metrics {
 impl Layout {
     pub(crate) fn begin_list(&mut self) {
         self.last = None;
+        self.placed.clear();
         self.twin = Adjustment::default();
     }
 
@@ -217,6 +220,18 @@ impl Layout {
     }
 
     fn place(&mut self, mut p: Pen) -> f32 {
+        // Highlighted letters are drawn five times: a pixel left, right, up and
+        // down for the outline, then the middle. All five move as the first
+        // did, and only the first counts towards the next letter's spacing.
+        let first = self.placed.iter().rev().find(|q| {
+            q.cell == p.cell
+                && q.ink.ch == p.ink.ch
+                && (0.0..=2.25).contains(&(p.x - q.x))
+                && (p.line - q.line).abs() <= 1.25
+        });
+        if let Some(first) = first {
+            return first.shift;
+        }
         if let Some(prev) = self
             .last
             .filter(|prev| prev.line == p.line && prev.scale == p.scale)
@@ -235,6 +250,7 @@ impl Layout {
             }
         }
         self.last = (p.ink.ch != 0 || p.shift > 0.).then_some(p);
+        self.placed.push(p);
         p.shift
     }
 }
@@ -250,7 +266,7 @@ fn spacing(a: u8, b: u8, gap: f32) -> f32 {
         (_, b',' | b'.' | b';' | b':') => 0.88,
         (_, b'?' | b'!') => 1.05,
         (b'\'', _) | (_, b'\'') => 1.,
-        (b'k' | b'K' | b'X' | b'x', b'e' | b'o' | b'c') => 0.78,
+        (b'k' | b'K' | b'X' | b'x', b'e' | b'o' | b'c' | b's') => 0.78,
         (
             b't' | b'r' | b'f' | b'V' | b'W' | b'T' | b'y' | b'v' | b'w',
             b'a' | b'c' | b'e' | b'o' | b'u',
@@ -268,6 +284,7 @@ fn spacing(a: u8, b: u8, gap: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 struct Pen {
+    cell: usize,
     x: f32,
     line: f32,
     width: f32,
@@ -377,6 +394,7 @@ impl Quad {
             return None;
         }
         Some(Pen {
+            cell,
             x: q.x,
             line: q.line,
             width,
@@ -450,6 +468,7 @@ mod tests {
 
     fn glyph(ch: u8, x: f32) -> Pen {
         Pen {
+            cell: ch as usize,
             x,
             line: 190.,
             width: 7.,
@@ -495,6 +514,36 @@ mod tests {
         );
         assert_eq!(layout.place(glyph(b'a', 50.)), 0.);
         assert_eq!(layout.place(glyph(b'i', 57.)), 0.);
+    }
+
+    #[test]
+    fn outlined_letters_stay_together_and_keep_normal_spacing() {
+        // "Lii!" as the game draws it, after a plain letter and a space
+        let word = [
+            (b'L', 54., 7.),
+            (b'i', 62., 2.),
+            (b'i', 65., 2.),
+            (b'!', 68., 2.),
+        ];
+        let pen = |(ch, x, width): (u8, f32, f32)| Pen {
+            width,
+            ..glyph(ch, x)
+        };
+        let mut plain = Layout::default();
+        plain.place(glyph(b't', 40.));
+        let want = word.map(|(ch, x, w)| plain.place(pen((ch, x - 1., w))));
+
+        let mut layered = Layout::default();
+        layered.place(glyph(b't', 40.));
+        for ((ch, x, w), want) in word.into_iter().zip(want) {
+            for (dx, dy) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (0., 0.)] {
+                let copy = Pen {
+                    line: 190. + dy,
+                    ..pen((ch, x + dx, w))
+                };
+                assert_eq!(layered.place(copy), want);
+            }
+        }
     }
 
     #[test]
