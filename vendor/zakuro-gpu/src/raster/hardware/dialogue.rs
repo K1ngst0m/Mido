@@ -301,9 +301,13 @@ fn spacing(a: u8, b: u8, gap: f32) -> f32 {
     match (a, b) {
         (b'y' | b'v' | b'w' | b'T' | b'V' | b'Y', b',' | b'.') => 0.42,
         (_, b',' | b'.' | b';' | b':') => 0.88,
+        // a tall stem right beside the mark crowds it
+        (b'b' | b'd' | b'f' | b'h' | b'k' | b'l', b'?' | b'!') => 1.56,
         (_, b'?' | b'!') => 1.05,
         (b'\'', _) | (_, b'\'') => 1.,
         (b'k' | b'K' | b'X' | b'x', b'e' | b'o' | b'c' | b's') => 0.78,
+        // the space under the arm of an r already reads as part of the gap
+        (b'r', b'a' | b'c' | b'e' | b'o') => 0.6,
         (
             b't' | b'r' | b'f' | b'V' | b'W' | b'T' | b'y' | b'v' | b'w',
             b'a' | b'c' | b'e' | b'o' | b'u',
