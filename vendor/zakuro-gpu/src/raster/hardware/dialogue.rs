@@ -3,7 +3,7 @@
 //! the same when another character appears, so never justify a whole line.
 use super::{Draw, Geometry, Inputs, Pass, Replaced};
 use crate::pack::{DialogueSheet, Picture};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -11,8 +11,15 @@ pub(crate) struct Layout {
     last: Option<Pen>,
     // The first copy of each letter placed in this list.
     placed: Vec<Pen>,
+    // Where outlined letters start. Kept between lists: a letter is only known
+    // to be outlined at its second copy, after the first has been placed.
+    outlined: HashSet<(usize, i32, i32)>,
     twin: Adjustment,
 }
+
+// How far the outline stands from a highlighted letter. The game uses a whole
+// pixel, which looks notched around the finer HD lettering.
+const OUTLINE: f32 = 0.65;
 
 // Distances in guest pixels. The upper LCD is rotated, so vertical
 // alignment changes the viewport's X axis, and tracking changes Y.
@@ -201,11 +208,15 @@ impl Layout {
         })();
         let shift = match next {
             Some(p) if p.width == 0. => Adjustment::default(), // a zero-width space draw may be culled entirely
-            Some(p) => Adjustment {
-                left: self.place(p),
-                rise: p.ink.rise - (240. - p.line) * p.ink.stretch,
-                stretch: p.ink.stretch,
-            },
+            Some(p) => {
+                let left = self.place(p);
+                let (in_left, in_up) = self.thin(&p);
+                Adjustment {
+                    left: left + in_left,
+                    rise: p.ink.rise - (240. - p.line) * p.ink.stretch + in_up,
+                    stretch: p.ink.stretch,
+                }
+            }
             None => {
                 self.last = None;
                 Adjustment::default()
@@ -219,17 +230,43 @@ impl Layout {
         shift
     }
 
-    fn place(&mut self, mut p: Pen) -> f32 {
-        // Highlighted letters are drawn five times: a pixel left, right, up and
-        // down for the outline, then the middle. All five move as the first
-        // did, and only the first counts towards the next letter's spacing.
-        let first = self.placed.iter().rev().find(|q| {
+    // The placed letter that `p` is, or is another copy of.
+    fn first_copy(&self, p: &Pen) -> Option<Pen> {
+        let found = self.placed.iter().rev().find(|q| {
             q.cell == p.cell
                 && q.ink.ch == p.ink.ch
                 && (0.0..=2.25).contains(&(p.x - q.x))
                 && (p.line - q.line).abs() <= 1.25
         });
-        if let Some(first) = first {
+        found.copied()
+    }
+
+    // How far left and up to move a copy to thin an outline. The first copy
+    // of a letter is the outline's left side, the middle is a pixel right of it.
+    fn thin(&self, p: &Pen) -> (f32, f32) {
+        match self.first_copy(p) {
+            Some(first) if self.outlined.contains(&first.spot()) => (
+                (p.x - first.x - 1.) * (1. - OUTLINE),
+                (p.line - first.line) * (1. - OUTLINE),
+            ),
+            _ => (0., 0.),
+        }
+    }
+
+    fn place(&mut self, mut p: Pen) -> f32 {
+        // Highlighted letters are drawn five times: a pixel left, right, up and
+        // down for the outline, then the middle. All five move as the first
+        // did, and only the first counts towards the next letter's spacing.
+        // They also keep the game's own spacing: closing it up, as for plain
+        // text, lets each outline paint over the letter before.
+        if let Some(first) = self.first_copy(&p) {
+            // the second copy, two pixels right, is what marks an outline
+            if (p.x - first.x - 2.).abs() < 0.25 && p.line == first.line {
+                if self.outlined.len() >= 4096 {
+                    self.outlined.clear();
+                }
+                self.outlined.insert(first.spot());
+            }
             return first.shift;
         }
         if let Some(prev) = self
@@ -238,7 +275,7 @@ impl Layout {
         {
             let gap = (p.x - prev.x) / p.scale - prev.width;
             if (-0.25..=9.).contains(&gap) {
-                if p.ink.ch == 0 || prev.ink.ch == 0 {
+                if p.ink.ch == 0 || prev.ink.ch == 0 || self.outlined.contains(&p.spot()) {
                     p.shift = prev.shift;
                 } else {
                     let space = (p.x - prev.x) / p.scale - prev.ink.right + p.ink.left;
@@ -291,6 +328,12 @@ struct Pen {
     scale: f32,
     ink: Ink,
     shift: f32,
+}
+
+impl Pen {
+    fn spot(&self) -> (usize, i32, i32) {
+        (self.cell, self.x as i32, self.line as i32)
+    }
 }
 
 struct Quad {
@@ -517,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn outlined_letters_stay_together_and_keep_normal_spacing() {
+    fn outlined_letters_stay_together_and_keep_the_games_spacing() {
         // "Lii!" as the game draws it, after a plain letter and a space
         let word = [
             (b'L', 54., 7.),
@@ -529,21 +572,53 @@ mod tests {
             width,
             ..glyph(ch, x)
         };
-        let mut plain = Layout::default();
-        plain.place(glyph(b't', 40.));
-        let want = word.map(|(ch, x, w)| plain.place(pen((ch, x - 1., w))));
-
-        let mut layered = Layout::default();
-        layered.place(glyph(b't', 40.));
-        for ((ch, x, w), want) in word.into_iter().zip(want) {
-            for (dx, dy) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (0., 0.)] {
-                let copy = Pen {
-                    line: 190. + dy,
-                    ..pen((ch, x + dx, w))
-                };
-                assert_eq!(layered.place(copy), want);
+        let mut layout = Layout::default();
+        // the first frame finds the outlines, the second is what stays on screen
+        for frame in 0..2 {
+            layout.begin_list();
+            layout.place(glyph(b'a', 31.));
+            let before = layout.place(glyph(b't', 40.));
+            assert!(before > 0.);
+            for (ch, x, w) in word {
+                let copies = [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (0., 0.)];
+                let shifts = copies.map(|(dx, dy)| {
+                    layout.place(Pen {
+                        line: 190. + dy,
+                        ..pen((ch, x + dx, w))
+                    })
+                });
+                assert!(shifts.iter().all(|&s| s == shifts[0]));
+                if frame == 1 {
+                    assert_eq!(shifts[0], before);
+                }
             }
         }
+    }
+
+    #[test]
+    fn outline_copies_close_in_on_the_middle() {
+        let mut layout = Layout::default();
+        let copies = [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (0., 0.)];
+        let at = |dx: f32, dy: f32| Pen {
+            line: 190. + dy,
+            ..glyph(b'a', 50. + dx)
+        };
+        for _ in 0..2 {
+            layout.begin_list();
+            for (dx, dy) in copies {
+                layout.place(at(dx, dy));
+            }
+        }
+        layout.begin_list();
+        for (dx, dy) in copies {
+            let shift = layout.place(at(dx, dy));
+            let (left, up) = layout.thin(&at(dx, dy));
+            assert!((dx - shift - left - dx * OUTLINE).abs() < 0.001);
+            assert!((dy - up - dy * OUTLINE).abs() < 0.001);
+        }
+        // plain text is left alone
+        layout.place(glyph(b'b', 80.));
+        assert_eq!(layout.thin(&glyph(b'b', 80.)), (0., 0.));
     }
 
     #[test]
