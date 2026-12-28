@@ -2356,7 +2356,11 @@ impl Hardware {
         }
     }
 
-    /// the GPU it draws with
+    /// Numeric IDs for the active Vulkan device.
+    pub(crate) fn adapter_ids(&self) -> (u32, u32, u32) {
+        self._shared.adapter_ids()
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

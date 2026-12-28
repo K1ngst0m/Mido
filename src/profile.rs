@@ -41,6 +41,18 @@ where
 
 /// One protocol record per error, even for a multi-line parser diagnostic.
 pub fn wrong_input(key: &str, err: impl std::fmt::Display) {
+    if crate::support::diagnostics::enabled() {
+        crate::support::stage(match key {
+            "game" => "setup rejected game",
+            "update" => "setup rejected update",
+            "dlc" => "setup rejected DLC",
+            "ds" => "setup rejected DS",
+            "textures" => "setup rejected textures",
+            "mod" => "setup rejected mod",
+            "jp-donor" => "setup rejected donor",
+            _ => "setup rejected input",
+        });
+    }
     println!(
         "wrong-input {key} {}",
         err.to_string().replace(['\n', '\r'], " ")

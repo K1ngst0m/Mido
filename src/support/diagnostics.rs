@@ -172,6 +172,13 @@ pub fn display(
     if !enabled() {
         return;
     }
+    if let Some((vendor, device, driver)) = gpu.adapter_ids() {
+        facts(&[
+            ("gpu_vendor", vendor as u64),
+            ("gpu_device", device as u64),
+            ("gpu_driver", driver as u64),
+        ]);
+    }
     facts(&[
         ("requested_scale", scale as u64),
         ("gpu", gpu.draws_on_gpu() as u64),
