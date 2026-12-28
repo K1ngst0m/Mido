@@ -110,7 +110,43 @@ impl Entry {
             .map(|(_, n)| n)
             .sum()
     }
+    fn diagnose(&self, profile: Option<&Rules>) {
+        if mido::support::diagnostics::enabled() {
+            use Category::*;
+            let mut mask = 0;
+            for (i, (category, key)) in [
+                (Demons, "demons"),
+                (Portraits, "portraits"),
+                (Backgrounds, "backgrounds"),
+                (Models, "models"),
+                (Fonts, "fonts"),
+                (Interface, "interface"),
+                (Other, "other"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                mido::support::diagnostics::facts(&[(
+                    key,
+                    self.counts.get(&category).copied().unwrap_or_default() as u64,
+                )]);
+                if self.disabled.contains(&category) {
+                    mask |= 1 << i;
+                }
+            }
+            mido::support::diagnostics::facts(&[
+                ("disabled_texture_mask", mask),
+                ("selected_texture_files", self.selected() as u64),
+                ("partial_hd_pack", self.incomplete_hd() as u64),
+                (
+                    "prewarm",
+                    u64::from(self.prewarm || profile.is_some_and(|r| r.prewarm)),
+                ),
+            ]);
+        }
+    }
     pub fn open_with(&self, data: &Path, profile: Option<&Rules>) -> Option<Pack> {
+        self.diagnose(profile);
         let directory = root(data).join(&self.directory);
         let rules = Rules {
             prewarm: self.prewarm || profile.is_some_and(|r| r.prewarm),
@@ -131,6 +167,31 @@ pub struct Library {
     pub packs: Vec<Entry>,
 }
 impl Library {
+    /// The profile may contain a selected pack even when rendering is disabled.
+    /// Do not include installation names, paths, digests or file lists.
+    pub fn diagnose(data: &Path) {
+        use ::mido::support::diagnostics::{enabled, facts};
+        if !enabled() {
+            return;
+        }
+        let Ok(library) = Self::read(data) else {
+            facts(&[("texture_library_error", 1)]);
+            return;
+        };
+        let selected = library.packs.iter().find(|p| p.enabled);
+        facts(&[
+            ("installed_texture_packs", library.packs.len() as u64),
+            ("selected_texture_pack", selected.is_some() as u64),
+            ("texture_library_error", 0),
+            ("texture_pack", 0),
+            ("texture_keys", 0),
+            ("decoded", 0),
+        ]);
+        if let Some(entry) = selected {
+            entry.diagnose(None);
+        }
+    }
+
     pub fn read(data: &Path) -> Result<Self> {
         let json = match fs::read(root(data).join("library.json")) {
             Ok(j) => j,
@@ -299,6 +360,9 @@ impl Live {
         self.directory = entry.map(|e| e.directory.clone());
         self.folder = self.directory.as_ref().map(|d| root(data).join(d));
         self.pack = Arc::downgrade(pack);
+        if mido::support::diagnostics::enabled() {
+            mido::support::diagnostics::facts(&[("texture_keys", pack.counts().0 as u64)]);
+        }
         if entry.is_some_and(|e| self.counts(e).is_none()) {
             *self = Self::default();
         }

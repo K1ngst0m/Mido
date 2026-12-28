@@ -13,6 +13,10 @@ use std::{
 pub fn texture_summary(pack: Option<&zakuro_gpu::pack::Pack>) {
     if let Some(pack) = pack {
         let (indexed, decoded) = pack.counts();
+        crate::support::diagnostics::facts(&[
+            ("texture_keys", indexed as u64),
+            ("decoded", decoded as u64),
+        ]);
         println!("texture_keys={indexed} decoded={decoded}");
     }
 }

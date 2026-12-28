@@ -200,6 +200,9 @@ impl Playback {
     /// Extra drift-correction pictures share a guest tick but have their own
     /// SDL submit and completion. Leave the primary picture's timings intact.
     pub fn record_present(&mut self, ready: Instant, submit: Instant, done: Instant) {
+        if crate::support::diagnostics::enabled() {
+            crate::support::diagnostics::present(self, done);
+        }
         let work_start = self.started.or(self.last_present).unwrap_or(ready);
         let elapsed = (
             ready.duration_since(work_start).as_micros(),

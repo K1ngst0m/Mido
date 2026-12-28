@@ -886,6 +886,15 @@ impl Gpu {
         let _ = sheets;
     }
 
+    /// Numeric identifiers for the device actually rendering guest graphics.
+    pub fn adapter_ids(&self) -> Option<(u32, u32, u32)> {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = &self.resources.hardware {
+            return Some(hardware.adapter_ids());
+        }
+        None
+    }
+
     /// is the 3D drawn on the host's GPU (enable_hardware_renderer worked) instead of in software
     pub fn draws_on_gpu(&self) -> bool {
         #[cfg(feature = "vulkan")]
