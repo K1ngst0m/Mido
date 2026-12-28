@@ -101,3 +101,9 @@ The three frontends use [Mido 5bfa7a5](https://github.com/K1ngst0m/Mido/commit/5
 - With `--diagnose` enabled, the paired console baselines matched for Masakado (5,250 ticks) and Dagda (5,100). Redux (2,170) and Classic (3,020) matched the independent clear-data traces, PCM digests and user trees. The silent audio backend allows checks of generated samples and queue state only.
 - The engine suite passed 77 tests. The game suites passed 303 in Masakado, 321 in Dagda and 241 in Demonica. Dagda's three opt-in language and timed-save desktop tests were skipped.
 - The Masakado x64 Windows executable ran under Proton 10 with a private launcher data directory. Its ZIP reported the mounted update and 18 DLC contents and excluded the tested paths. This check used the launcher environment variable directly. Native Windows and the Windows launcher UI were outside this test.
+
+### Published packages
+
+[Masakado v0.3.2](https://github.com/K1ngst0m/Masakado/releases/tag/v0.3.2), [Dagda v0.4.1](https://github.com/K1ngst0m/Dagda/releases/tag/v0.4.1) and [Demonica v0.1.3-preview](https://github.com/K1ngst0m/Demonica/releases/tag/v0.1.3-preview) pin the same engine commit. Only the package versions changed after the diagnostic replay checks.
+
+The final Linux x64 archives passed the isolated RecompLauncher setup and play checks with diagnostics enabled and disabled. Each AppImage contained the same game executable as the corresponding archive. All three packaged Windows x64 executables produced diagnostic ZIPs under Proton 10 with the launcher data path supplied directly. All nine packaged manifests passed schema and launch-target checks. After publication, the nine public downloads and nine checksum files matched the local files byte for byte.
