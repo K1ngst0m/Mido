@@ -4,12 +4,12 @@ Search by feature before writing a new implementation. Check both the [engine en
 
 ## Snapshot
 
-Public main branches reviewed on 2026-12-28 against [Mido 5bfa7a5](https://github.com/K1ngst0m/Mido/commit/5bfa7a5cf1e4c1ebadc9b95b845dbf9e4eeadbc5). The game links freeze the audited code. The Mido links follow this guide. Release tags can pin different versions.
+Public main branches reviewed on 2026-12-28 against [Mido a4658a9](https://github.com/K1ngst0m/Mido/commit/a4658a98d5425feb3f34b91c7fa1eb0b57f3b4dc). The game links freeze the audited code. The Mido links follow this guide. Release tags can pin different versions.
 
 | Game at review | Mido pin | Release tag and its Mido pin at review |
 |---|---|---|
 | [Dagda](https://github.com/K1ngst0m/Dagda/tree/5061277298bb2402d93c11273c581a51caca53d0) | `5bfa7a5` | [v0.4.1](https://github.com/K1ngst0m/Dagda/tree/v0.4.1) · `5bfa7a5` |
-| [Masakado](https://github.com/K1ngst0m/Masakado/tree/662c0905479bbfdd6e4d4efbb1eb065c235b9a98) | `5bfa7a5` | [v0.3.2](https://github.com/K1ngst0m/Masakado/tree/v0.3.2) · `5bfa7a5` |
+| [Masakado](https://github.com/K1ngst0m/Masakado/tree/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4) | `a4658a9` | [v0.3.2](https://github.com/K1ngst0m/Masakado/tree/v0.3.2) · `5bfa7a5` |
 | [Demonica](https://github.com/K1ngst0m/Demonica/tree/2aee45c19c3ceeabc117d6c017d086ce8343fbe6) | `5bfa7a5` | [v0.1.3-preview](https://github.com/K1ngst0m/Demonica/tree/v0.1.3-preview) · `5bfa7a5` |
 
 **Used** means a production path reaches the shared implementation, sometimes behind a setting or hardware check. **Part** means only the named subset is shared. **Local** means a distinct game implementation. **Open** means the pin has an entry point with no matching call found and a plausible use worth checking. **Pin** means that version lacks the capability. **Specific** means the format, platform or design has no established need here. **Tool** indicates test or developer support. These are source findings. A call site alone establishes neither performance nor a shipped default.
@@ -31,7 +31,7 @@ See [manual checks and issue evidence](REGRESSION.md) for the scope of the lates
 | [AOT image I/O](vendor/zakuro-aot/src/runtime.rs) · `AotImage::write_to`, `LoadedAot::read_streaming` | Open | Open | Open | All three currently compile the title at startup. Serialization exists. A safe, compatible persistent cache would require more work. |
 | [System](vendor/zakuro-core), [common types](vendor/zakuro-common) and [filesystem](vendor/zakuro-fs) | Used | Used | Used | Boot, input, services, audio, archives and layered files. Games select content, DLC and data roots. |
 | [GPU](vendor/zakuro-gpu) rendering, scale and interpolation | Used | Used | Used | [Device controls](vendor/zakuro-gpu/src/lib.rs) and [draw matching](vendor/zakuro-gpu/src/interpolation.rs). Keep HUD exclusions and scene detection local. |
-| [Lower-screen sprite capture](vendor/zakuro-gpu/src/sprites.rs) · `Gpu::capture_lower_sprites` | Open | Open | Open | Opt in per title. The Masakado PR 28 adapter supplies portrait dimensions and effect hashes for the battle HUD. The published pins above have no capture. Compare hit, healing and party changes against the lower screen, including texture-pack changes. |
+| [Lower-screen sprite capture](vendor/zakuro-gpu/src/sprites.rs) · `Gpu::capture_lower_sprites` | Pin | Used | Pin | [Masakado][ma-main] enables capture outside console mode and supplies portrait dimensions and effect hashes for the battle HUD. Compare hits, healing and party changes with the lower screen, including texture-pack changes. |
 | [Vulkan pipeline cache](vendor/zakuro-gpu/src/raster/hardware.rs) and [vertex warm-up](vendor/zakuro-gpu/src/raster/hardware/warm.rs) | Used | Used | Used | [Hardware startup](vendor/zakuro-core/src/loader.rs) activates this path with caching available. Keep title, device and driver compatibility. The vertex cache stores translation inputs. |
 | [Fragment pipeline warm-up](vendor/zakuro-gpu/src/raster/hardware/fragments.rs) · `Gpu::prewarm_fragments` | Used | Used | Used | [Dagda][da-main], [Masakado][ma-main] and [Demonica][sj-main] supply a title profile and the active layer attachment at desktop boot. Applies to CPU-placed geometry on dynamic-blend Vulkan devices, including hybrid rendering on Deck. See [collecting profiles](#fragment-profiles). |
 | [Scissor and viewport](vendor/zakuro-gpu/src/raster.rs) · [registers](vendor/zakuro-gpu/src/registers.rs) | Used | Used | Used | Includes the last pixel and distinguishes adjacent draws. |
@@ -187,23 +187,23 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [da-setup]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/setup.rs
 [da-speed]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/desktop/speed.rs
 [da-textures]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/mods/textures.rs
-[ma-addons]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/addons.rs
-[ma-art]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/iv_art.rs
-[ma-bind]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/desktop/bindings.rs
-[ma-desktop]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/desktop.rs
-[ma-engine]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/iv.rs
-[ma-history]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/saves/browser.rs
-[ma-launch]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/recomplauncher.json
-[ma-main]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/main.rs
-[ma-mods]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/mods.rs
-[ma-pacing]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/pacing.rs
-[ma-package]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/scripts/package.py
-[ma-packages]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/packages.rs
-[ma-presence]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/presence.rs
-[ma-proj]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/projection.rs
-[ma-saves]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/saves.rs
-[ma-settings]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/settings.rs
-[ma-setup]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/setup.rs
+[ma-addons]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/addons.rs
+[ma-art]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/iv_art.rs
+[ma-bind]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/desktop/bindings.rs
+[ma-desktop]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/desktop.rs
+[ma-engine]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/iv.rs
+[ma-history]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/saves/browser.rs
+[ma-launch]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/recomplauncher.json
+[ma-main]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/main.rs
+[ma-mods]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/mods.rs
+[ma-pacing]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/pacing.rs
+[ma-package]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/scripts/package.py
+[ma-packages]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/packages.rs
+[ma-presence]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/presence.rs
+[ma-proj]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/projection.rs
+[ma-saves]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/saves.rs
+[ma-settings]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/settings.rs
+[ma-setup]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/setup.rs
 [sj-art]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/ds/art.rs
 [sj-bind]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop/bindings.rs
 [sj-boost]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/boost.rs
@@ -228,7 +228,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [sj-subset]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/scripts/subset-menu.py
 [sj-texture-menu]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop/menu/textures.rs
 [sj-unpack]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/compression.rs
-[ma-entry]: https://github.com/K1ngst0m/Masakado/blob/662c0905479bbfdd6e4d4efbb1eb065c235b9a98/src/ui/entry.rs
+[ma-entry]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/ui/entry.rs
 
 ### Interrupted graphics sessions and software audio
 
