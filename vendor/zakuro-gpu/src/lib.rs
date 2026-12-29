@@ -1545,7 +1545,7 @@ impl Gpu {
                 self.immediate.vertices = vertices;
                 return;
             }
-            sprites.behind(&self.internal, vertices.len());
+            sprites.behind(&self.internal, &vertices);
             sprites.see(
                 &self.internal,
                 memory,

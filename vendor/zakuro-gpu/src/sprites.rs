@@ -94,6 +94,8 @@ pub struct Backdrop {
     pub frozen: bool,
     /// Squares and shades laid over it.
     pub tiles: u8,
+    /// Someone stands on the page, as large as the screen is high.
+    pub figure: bool,
 }
 
 /// Sprites of one picture to leave out of the upper screen.
@@ -146,13 +148,18 @@ impl Sprites {
     }
 
     /// Looks at a sprite draw of the upper screen.
-    pub(crate) fn behind(&mut self, r: &[u32], vertices: usize) {
-        if vertices != 4 || !upper(r) || r[REG_TEXTURE_CONFIG] & 1 == 0 {
+    pub(crate) fn behind(&mut self, r: &[u32], vertices: &[[[f32; 4]; 16]]) {
+        if vertices.len() != 4 || !upper(r) || r[REG_TEXTURE_CONFIG] & 1 == 0 {
             return;
         }
         match ((r[0x82] >> 16) & 0x7FF, r[0x82] & 0x7FF, r[0x8E] & 0xF) {
             (256, 256, 3) => self.drawing.frozen = true,
             (256, 64, 5) => self.drawing.tiles = self.drawing.tiles.saturating_add(1),
+            // Cut into tiles, all at a depth of their own. Small signs share it.
+            (256, 256, 13) => {
+                let [first, last] = [vertices[0][0], vertices[3][0]];
+                self.drawing.figure |= first[2] == 125. / 256. && last[0] - first[0] > 16.;
+            }
             _ => (),
         }
     }
@@ -360,18 +367,32 @@ mod tests {
         };
         let (photo, tile) = (quad(256, 256, 3), quad(256, 64, 5));
         let mut s = Sprites::default();
+        let sprite = |z: f32, wide: f32| {
+            let mut v = [[[0f32; 4]; 16]; 4];
+            v[0][0] = [200., 20., z, 1.];
+            v[3][0] = [200. + wide, 60., z, 1.];
+            v
+        };
+        let plain = sprite(0.25, 64.);
         // A figure on a page stands before the frozen scene.
-        s.behind(&photo, 4);
-        s.behind(&tile, 4);
-        s.behind(&tile, 4);
+        s.behind(&photo, &plain);
+        s.behind(&tile, &plain);
+        s.behind(&tile, &plain);
         s.mesh(&photo);
         s.send(1);
-        assert_eq!(s.sent_to(1), Backdrop { frozen: true, tiles: 2 });
+        assert_eq!(s.sent_to(1), Backdrop { frozen: true, tiles: 2, figure: false });
         // The scene covers it, on a screen of its own.
-        s.behind(&photo, 4);
+        s.behind(&photo, &plain);
         s.mesh(&photo);
         s.send(2);
         assert_eq!(s.sent_to(2), Backdrop::default());
         assert!(s.sent_to(1).frozen && !s.sent_to(3).frozen);
+        // Neither the plates of a page nor small signs are someone.
+        let piece = quad(256, 256, 13);
+        for (z, wide, someone) in [(0.25, 64., false), (125. / 256., 7., false), (125. / 256., 64., true)] {
+            s.behind(&piece, &sprite(z, wide));
+            s.send(4);
+            assert_eq!(s.sent_to(4).figure, someone);
+        }
     }
 }
