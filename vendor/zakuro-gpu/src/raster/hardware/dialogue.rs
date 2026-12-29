@@ -1,16 +1,26 @@
 //! Position HD dialogue sprites at their visible ink edges. The console
 //! still chooses every character, row and reveal tick. A prefix must look
 //! the same when another character appears, so never justify a whole line.
-use super::{Draw, Geometry, Inputs, Pass, Replaced};
+use super::{Draw, Geometry, Inputs, Pass, Replaced, Screen};
 use crate::pack::{DialogueSheet, Picture};
-use std::collections::HashMap;
+use crate::shader::{INPUT_REGISTERS, Vec4};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(crate) struct Layout {
     pub(crate) sheets: &'static [DialogueSheet],
     last: Option<Pen>,
+    // The first copy of each letter placed in this list.
+    placed: Vec<Pen>,
+    // Where outlined letters start. Kept between lists: a letter is only known
+    // to be outlined at its second copy, after the first has been placed.
+    outlined: HashSet<(usize, i32, i32)>,
     twin: Adjustment,
 }
+
+// How far the outline stands from a highlighted letter. The game uses a whole
+// pixel, which looks notched around the finer HD lettering.
+const OUTLINE: f32 = 0.65;
 
 // Distances in guest pixels. The upper LCD is rotated, so vertical
 // alignment changes the viewport's X axis, and tracking changes Y.
@@ -19,6 +29,37 @@ pub(super) struct Adjustment {
     pub left: f32,
     pub rise: f32,
     pub stretch: f32,
+}
+
+/// How much further right a letter's quad has to reach to show all its ink,
+/// in guest pixels and across the texture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Cut {
+    right: f32,
+    u: f32,
+}
+
+impl Cut {
+    pub(super) fn shaded(self, vertices: &[[Vec4; INPUT_REGISTERS]]) -> Option<[[Vec4; INPUT_REGISTERS]; 4]> {
+        let mut quad: [_; 4] = vertices.try_into().ok()?;
+        let edge = quad[2][0][0];
+        for v in quad.iter_mut().filter(|v| v[0][0] == edge) {
+            v[0][0] += self.right;
+            v[2][0] += self.u;
+        }
+        Some(quad)
+    }
+
+    // The upper screen lies on its side here.
+    pub(super) fn placed(self, vertices: &[Screen]) -> Option<[Screen; 4]> {
+        let mut quad: [_; 4] = vertices.try_into().ok()?;
+        let edge = quad[2].y;
+        for v in quad.iter_mut().filter(|v| v.y == edge) {
+            v.y -= self.right;
+            v.texcoords_over_w[0][0] += self.u;
+        }
+        Some(quad)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -103,6 +144,7 @@ pub(super) struct Metrics {
 impl Layout {
     pub(crate) fn begin_list(&mut self) {
         self.last = None;
+        self.placed.clear();
         self.twin = Adjustment::default();
     }
 
@@ -163,6 +205,23 @@ impl Layout {
         Some(Box::new(Metrics { sheet, cells }))
     }
 
+    /// What a letter's quad leaves out on the right. The game cuts each to
+    /// the width of its own letter, and a few HD ones are wider.
+    pub(super) fn cut(&self, draw: &Draw, replaced: &HashMap<usize, Replaced>) -> Option<Cut> {
+        if self.sheets.is_empty() || draw.height != 400 {
+            return None;
+        }
+        let tex = draw.textures[0].as_ref()?;
+        let metrics = replaced
+            .get(&super::material_key(tex.replacement.as_ref()?))?
+            .glyphs
+            .as_deref()?;
+        if (tex.width, tex.height) != metrics.sheet.size {
+            return None;
+        }
+        Quad::read(draw)?.pen(metrics.sheet, Some(metrics))?.cut(metrics.sheet)
+    }
+
     pub(super) fn shift(
         &mut self,
         draw: &Draw,
@@ -198,11 +257,15 @@ impl Layout {
         })();
         let shift = match next {
             Some(p) if p.width == 0. => Adjustment::default(), // a zero-width space draw may be culled entirely
-            Some(p) => Adjustment {
-                left: self.place(p),
-                rise: p.ink.rise - (240. - p.line) * p.ink.stretch,
-                stretch: p.ink.stretch,
-            },
+            Some(p) => {
+                let left = self.place(p);
+                let (in_left, in_up) = self.thin(&p);
+                Adjustment {
+                    left: left + in_left,
+                    rise: p.ink.rise - (240. - p.line) * p.ink.stretch + in_up,
+                    stretch: p.ink.stretch,
+                }
+            }
             None => {
                 self.last = None;
                 Adjustment::default()
@@ -216,14 +279,52 @@ impl Layout {
         shift
     }
 
+    // The placed letter that `p` is, or is another copy of.
+    fn first_copy(&self, p: &Pen) -> Option<Pen> {
+        let found = self.placed.iter().rev().find(|q| {
+            q.cell == p.cell
+                && q.ink.ch == p.ink.ch
+                && (0.0..=2.25).contains(&(p.x - q.x))
+                && (p.line - q.line).abs() <= 1.25
+        });
+        found.copied()
+    }
+
+    // How far left and up to move a copy to thin an outline. The first copy
+    // of a letter is the outline's left side, the middle is a pixel right of it.
+    fn thin(&self, p: &Pen) -> (f32, f32) {
+        match self.first_copy(p) {
+            Some(first) if self.outlined.contains(&first.spot()) => (
+                (p.x - first.x - 1.) * (1. - OUTLINE),
+                (p.line - first.line) * (1. - OUTLINE),
+            ),
+            _ => (0., 0.),
+        }
+    }
+
     fn place(&mut self, mut p: Pen) -> f32 {
+        // Highlighted letters are drawn five times: a pixel left, right, up and
+        // down for the outline, then the middle. All five move as the first
+        // did, and only the first counts towards the next letter's spacing.
+        // They also keep the game's own spacing: closing it up, as for plain
+        // text, lets each outline paint over the letter before.
+        if let Some(first) = self.first_copy(&p) {
+            // the second copy, two pixels right, is what marks an outline
+            if (p.x - first.x - 2.).abs() < 0.25 && p.line == first.line {
+                if self.outlined.len() >= 4096 {
+                    self.outlined.clear();
+                }
+                self.outlined.insert(first.spot());
+            }
+            return first.shift;
+        }
         if let Some(prev) = self
             .last
             .filter(|prev| prev.line == p.line && prev.scale == p.scale)
         {
             let gap = (p.x - prev.x) / p.scale - prev.width;
             if (-0.25..=9.).contains(&gap) {
-                if p.ink.ch == 0 || prev.ink.ch == 0 {
+                if p.ink.ch == 0 || prev.ink.ch == 0 || self.outlined.contains(&p.spot()) {
                     p.shift = prev.shift;
                 } else {
                     let space = (p.x - prev.x) / p.scale - prev.ink.right + p.ink.left;
@@ -235,6 +336,7 @@ impl Layout {
             }
         }
         self.last = (p.ink.ch != 0 || p.shift > 0.).then_some(p);
+        self.placed.push(p);
         p.shift
     }
 }
@@ -248,9 +350,13 @@ fn spacing(a: u8, b: u8, gap: f32) -> f32 {
     match (a, b) {
         (b'y' | b'v' | b'w' | b'T' | b'V' | b'Y', b',' | b'.') => 0.42,
         (_, b',' | b'.' | b';' | b':') => 0.88,
+        // a tall stem right beside the mark crowds it
+        (b'b' | b'd' | b'f' | b'h' | b'k' | b'l', b'?' | b'!') => 1.56,
         (_, b'?' | b'!') => 1.05,
         (b'\'', _) | (_, b'\'') => 1.,
-        (b'k' | b'K' | b'X' | b'x', b'e' | b'o' | b'c') => 0.78,
+        (b'k' | b'K' | b'X' | b'x', b'e' | b'o' | b'c' | b's') => 0.78,
+        // the space under the arm of an r already reads as part of the gap
+        (b'r', b'a' | b'c' | b'e' | b'o') => 0.6,
         (
             b't' | b'r' | b'f' | b'V' | b'W' | b'T' | b'y' | b'v' | b'w',
             b'a' | b'c' | b'e' | b'o' | b'u',
@@ -268,12 +374,32 @@ fn spacing(a: u8, b: u8, gap: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 struct Pen {
+    cell: usize,
     x: f32,
     line: f32,
     width: f32,
     scale: f32,
     ink: Ink,
     shift: f32,
+}
+
+impl Pen {
+    fn cut(&self, sheet: &DialogueSheet) -> Option<Cut> {
+        if self.ink.ch == 0 || self.width == 0. || self.ink.right <= self.width {
+            return None;
+        }
+        // A quarter pixel more for the soft edge, inside the letter's cell.
+        let end = (self.ink.right + 0.25).min((sheet.pitch.0 - 1) as f32);
+        let more = end - self.width;
+        Some(Cut {
+            right: more * self.scale,
+            u: more / sheet.size.0 as f32,
+        })
+    }
+
+    fn spot(&self) -> (usize, i32, i32) {
+        (self.cell, self.x as i32, self.line as i32)
+    }
 }
 
 struct Quad {
@@ -355,7 +481,7 @@ impl Quad {
         }
         let width = (q.du * w as f32).round();
         let cell = (v / dy * (w / dx) + u / dx) as usize;
-        let mut ink = metrics
+        let ink = metrics
             .and_then(|m| m.cells.get(cell).copied().flatten())
             .unwrap_or(Ink {
                 ch: 0,
@@ -363,7 +489,6 @@ impl Quad {
                 right: width,
                 ..Ink::default()
             });
-        ink.right = ink.right.min(width);
         let scale = if width == 0. {
             1.
         } else {
@@ -377,6 +502,7 @@ impl Quad {
             return None;
         }
         Some(Pen {
+            cell,
             x: q.x,
             line: q.line,
             width,
@@ -450,6 +576,7 @@ mod tests {
 
     fn glyph(ch: u8, x: f32) -> Pen {
         Pen {
+            cell: ch as usize,
             x,
             line: 190.,
             width: 7.,
@@ -462,6 +589,31 @@ mod tests {
             },
             shift: 0.,
         }
+    }
+
+    #[test]
+    fn a_letter_wider_than_its_quad_is_shown_whole() {
+        let mut q = glyph(b'Q', 50.);
+        assert_eq!(q.cut(&SHEET), None);
+        q.width = 6.;
+        q.ink.right = 6.5;
+        let cut = q.cut(&SHEET).unwrap();
+        assert_eq!((cut.right, cut.u), (0.75, 0.75 / 16.));
+        // Never into the next letter's cell.
+        q.ink.right = 7.;
+        assert_eq!(q.cut(&SHEET).unwrap().right, 1.);
+        let at = |x: f32, u: f32| {
+            let mut v = [[0f32; 4]; INPUT_REGISTERS];
+            v[0][0] = x;
+            v[2][0] = u;
+            v
+        };
+        let quad: [[Vec4; INPUT_REGISTERS]; 4] =
+            [at(50., 0.), at(50., 0.), at(56., 0.5), at(56., 0.5)];
+        let wide = cut.shaded(&quad).unwrap();
+        assert_eq!(wide.map(|v| v[0][0]), [50., 50., 56.75, 56.75]);
+        assert_eq!(wide[2][2][0], 0.5 + 0.75 / 16.);
+        assert!(cut.shaded(&quad[..3]).is_none());
     }
 
     #[test]
@@ -495,6 +647,68 @@ mod tests {
         );
         assert_eq!(layout.place(glyph(b'a', 50.)), 0.);
         assert_eq!(layout.place(glyph(b'i', 57.)), 0.);
+    }
+
+    #[test]
+    fn outlined_letters_stay_together_and_keep_the_games_spacing() {
+        // "Lii!" as the game draws it, after a plain letter and a space
+        let word = [
+            (b'L', 54., 7.),
+            (b'i', 62., 2.),
+            (b'i', 65., 2.),
+            (b'!', 68., 2.),
+        ];
+        let pen = |(ch, x, width): (u8, f32, f32)| Pen {
+            width,
+            ..glyph(ch, x)
+        };
+        let mut layout = Layout::default();
+        // the first frame finds the outlines, the second is what stays on screen
+        for frame in 0..2 {
+            layout.begin_list();
+            layout.place(glyph(b'a', 31.));
+            let before = layout.place(glyph(b't', 40.));
+            assert!(before > 0.);
+            for (ch, x, w) in word {
+                let copies = [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (0., 0.)];
+                let shifts = copies.map(|(dx, dy)| {
+                    layout.place(Pen {
+                        line: 190. + dy,
+                        ..pen((ch, x + dx, w))
+                    })
+                });
+                assert!(shifts.iter().all(|&s| s == shifts[0]));
+                if frame == 1 {
+                    assert_eq!(shifts[0], before);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn outline_copies_close_in_on_the_middle() {
+        let mut layout = Layout::default();
+        let copies = [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (0., 0.)];
+        let at = |dx: f32, dy: f32| Pen {
+            line: 190. + dy,
+            ..glyph(b'a', 50. + dx)
+        };
+        for _ in 0..2 {
+            layout.begin_list();
+            for (dx, dy) in copies {
+                layout.place(at(dx, dy));
+            }
+        }
+        layout.begin_list();
+        for (dx, dy) in copies {
+            let shift = layout.place(at(dx, dy));
+            let (left, up) = layout.thin(&at(dx, dy));
+            assert!((dx - shift - left - dx * OUTLINE).abs() < 0.001);
+            assert!((dy - up - dy * OUTLINE).abs() < 0.001);
+        }
+        // plain text is left alone
+        layout.place(glyph(b'b', 80.));
+        assert_eq!(layout.thin(&glyph(b'b', 80.)), (0., 0.));
     }
 
     #[test]
