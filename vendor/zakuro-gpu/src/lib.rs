@@ -5,7 +5,7 @@ pub mod blend;
 #[cfg(feature = "vulkan")]
 mod device;
 mod sprites;
-pub use sprites::{Sprite, SpriteCapture};
+pub use sprites::{Backdrop, Omission, Sprite, SpriteCapture};
 #[cfg(feature = "vulkan")]
 mod instance;
 mod pattern;
@@ -439,6 +439,11 @@ impl Gpu {
     ) {
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
+        if input_height == 400 && (flags >> 5) & 1 == 0 {
+            if let Some(sprites) = self.sprites.as_mut() {
+                sprites.send(output_paddr);
+            }
+        }
 
         // flag layout, from the transfer engine's register
         //   bit 0         flip the input vertically
@@ -490,6 +495,8 @@ impl Gpu {
             if output_tiled { "tiled" } else { "linear" },
         );
 
+        #[cfg(feature = "vulkan")]
+        let mut photo = false;
         // what the host GPU drew it transfers itself, keeping the output
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -507,7 +514,13 @@ impl Gpu {
                 input_format,
                 output_format,
             };
-            match hardware.display_transfer(memory, &transfer) {
+            // a frame frozen in place, which goes to memory below, its picture kept as fine as it was drawn
+            photo = hardware.photograph(&transfer).unwrap_or_else(|error| {
+                log::error!("the GPU could not keep a frozen frame, {error}");
+                false
+            });
+            let done = if photo { Ok(false) } else { hardware.display_transfer(memory, &transfer) };
+            match done {
                 Ok(true) => {
                     if let (Some(i), Some(batch)) = (&mut self.interpolation, hardware.last_submission()) {
                         if i.transferred(batch, input_paddr) {
@@ -562,6 +575,10 @@ impl Gpu {
                 halve_tiles(input, input_width, &mut output, output_width, (copy_width, copy_height));
             }
             memory.write(output_base, &output);
+            #[cfg(feature = "vulkan")]
+            if let Some(hardware) = self.resources.hardware.as_mut().filter(|_| photo) {
+                hardware.developed(&output);
+            }
             self.transfers += 1;
             return;
         }
@@ -768,6 +785,21 @@ impl Gpu {
     /// Opt in only for titles that project the lower screen onto a host HUD.
     pub fn capture_lower_sprites(&mut self, rules: SpriteCapture) {
         self.sprites = Some(Box::new(sprites::Sprites::new(rules)));
+    }
+
+    /// Leave these sprites out of the upper screen from here on.
+    pub fn omit_sprites(&mut self, sprites: &'static [Omission]) {
+        if let Some(seen) = self.sprites.as_mut() {
+            seen.omitted = sprites;
+        }
+    }
+
+    /// What the picture now on the upper screen has behind a menu.
+    pub fn backdrop(&self) -> Backdrop {
+        self.sprites
+            .as_ref()
+            .map(|s| s.sent_to(self.framebuffers[0].address_left()))
+            .unwrap_or_default()
     }
 
     /// The effect sprites of the lower screen's last finished frame.
@@ -1412,6 +1444,7 @@ impl Gpu {
         self.draw_calls += 1;
         if let Some(sprites) = self.sprites.as_mut() {
             sprites.pass(&self.internal);
+            sprites.mesh(&self.internal);
         }
         renderer.draw(DrawCall {
             indexed,
@@ -1507,6 +1540,12 @@ impl Gpu {
         self.prepare_shaders();
         if let Some(sprites) = self.sprites.as_mut() {
             sprites.pass(&self.internal);
+            if sprites.omits(&self.internal, memory, &self.vertex_shader, &vertices) {
+                vertices.clear();
+                self.immediate.vertices = vertices;
+                return;
+            }
+            sprites.behind(&self.internal, vertices.len());
             sprites.see(
                 &self.internal,
                 memory,

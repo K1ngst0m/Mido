@@ -21,6 +21,7 @@ use std::thread;
 use ash::vk;
 mod bloom;
 mod halve;
+mod photo;
 mod depth_scale;
 mod dialogue;
 mod display;
@@ -1898,6 +1899,7 @@ pub struct Hardware {
     /// Matching glow for the interpolated presentation samples.
     bloom: bloom::Bloom,
     halves: halve::Halves,
+    photo: photo::Photo,
     /// made the first time a display transfer runs here
     transfer: Option<Compute>,
     /// made the first time a texture gets read out of a depth buffer, w/ where the samples go on the way
@@ -2211,6 +2213,7 @@ impl Hardware {
                 last_pipeline: None,
                 bloom: bloom::Bloom::default(),
                 halves: halve::Halves::default(),
+                photo: photo::Photo::default(),
                 transfer: None,
                 depth: None,
                 depth_scale: None,
@@ -4541,7 +4544,10 @@ impl Hardware {
                             Filtering::of(bound)
                         }
                         (None, None) => {
-                            let (view, picture) = self.texture(bound)?;
+                            let (view, picture) = match self.photo_view(bound) {
+                                Some(view) => (view, None),
+                                None => self.texture(bound)?,
+                            };
                             (views[unit], twin_views[unit], extra_views[unit]) = (view, view, view);
                             if bloom.is_some() && unit == 0 && picture.is_none() && (bound.width, bound.height, bound.levels) == (64, 64, 1) {
                                 let key = Arc::as_ptr(&bound.texels) as *const u8 as usize;
@@ -4576,13 +4582,27 @@ impl Hardware {
         };
 
         let (width, height) = (draw.width as f32, draw.height as f32);
+        // an HD letter can be wider than the box the title draws it in
+        let cut = self.dialogue.cut(draw, &self.replaced);
         let (vertex_count, (vertex_offset, index_offset), mut shaded) = match draw.geometry {
             Geometry::Placed { vertices, indices } => {
+                let widened = cut.and_then(|cut| cut.placed(vertices));
+                let vertices = widened.as_ref().map_or(vertices, |v| v.as_slice());
                 let offsets = self.place(vertices, indices, (width, height), depth_map)?;
                 (indices.len(), offsets, None)
             }
             Geometry::Shaded(shading) => {
-                let staged = self.stage_shading(memory, shading, depth_map)?;
+                let widened = cut.and_then(|cut| match shading.inputs {
+                    Inputs::Decoded(decoded) => cut.shaded(decoded),
+                    Inputs::Raw(_) => None,
+                });
+                let staged = match &widened {
+                    Some(inputs) => {
+                        let wide = Shading { inputs: Inputs::Decoded(inputs), ..*shading };
+                        self.stage_shading(memory, &wide, depth_map)?
+                    }
+                    None => self.stage_shading(memory, shading, depth_map)?,
+                };
                 (shading.primitives.count(), (0, 0), Some(staged))
             }
         };
@@ -4939,6 +4959,7 @@ impl Hardware {
     /// drops what the GPU drew that guest memory lacks, memory having been put back like a save state had it,
     /// each buffer takes memory's bytes at its next use
     pub(crate) fn forget(&mut self) {
+        self.photo.forget();
         self.bloom.chain = None;
         self.halves.current = None;
         // the heap starts over b4 the next draw
@@ -6642,7 +6663,7 @@ impl Drop for Hardware {
                     self.destroy_image(image);
                 }
             }
-            for image in self.bloom.images.iter().chain(&self.halves.images).flatten() {
+            for image in self.bloom.images.iter().chain(&self.halves.images).flatten().chain(&self.photo.image) {
                 self.destroy_image(image);
             }
             self.destroy_image(&self.blank);

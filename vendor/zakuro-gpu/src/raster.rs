@@ -3236,6 +3236,14 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
     }
     let textures: [Option<BoundTexture>; 3] =
         std::array::from_fn(|unit| bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], covered[unit]));
+    #[cfg(feature = "vulkan")]
+    if let Some(hardware) = resources.hardware.as_mut() {
+        for (unit, bound) in textures.iter().enumerate() {
+            if let Some((bound, texture)) = bound.as_ref().filter(|b| b.drawn.is_none()).zip(drawn_texture(registers, memory, unit)) {
+                hardware.recognise(memory, &texture, bound);
+            }
+        }
+    }
     let tex_env = resources.tex_env.read(registers);
     // the lighting only matters to a draw whose combiners read it
     let lighting = if tex_env.reads_lighting() { resources.lighting.read(registers) } else { None };
