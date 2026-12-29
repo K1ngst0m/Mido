@@ -68,13 +68,21 @@ pub(crate) struct Translation {
     pub version: &'static str,
     pub locale: &'static str,
     pub archive: &'static str,
+    // For a resource-only distribution, extract one approved subtree.
+    // The executable and the other platform's duplicate files stay outside.
+    pub mirror: Option<(&'static str, u64)>,
     pub code: &'static str,
     pub resources: &'static str,
 }
 impl Translation {
     pub(super) fn manifest(&self) -> String {
+        let patch = if self.mirror.is_some() {
+            ""
+        } else {
+            "code_patch = \"code.bin\"\n"
+        };
         format!(
-            "api = 1\nid = {:?}\nversion = {:?}\ncode_sha256 = {CODE_SHA:?}\ncode_patch = \"code.bin\"\n[language]\nlocale = {:?}\ndirectory = \"romfs\"\n",
+            "api = 1\nid = {:?}\nversion = {:?}\ncode_sha256 = {CODE_SHA:?}\n{patch}[language]\nlocale = {:?}\ndirectory = \"romfs\"\n",
             self.id, self.version, self.locale
         )
     }
@@ -89,7 +97,19 @@ pub(crate) fn translation_layout<R: Read + io::Seek>(archive: &zip::ZipArchive<R
         return false;
     }
     let path = format!("{TITLE:016X}/code.bin");
-    archive.file_names().flatten().any(|name| name == path)
+    archive.file_names().flatten().any(|name| {
+        name == path
+            || TRANSLATIONS
+                .iter()
+                .any(|t| t.mirror.is_some_and(|(root, _)| name.starts_with(root)))
+    })
+}
+
+pub(super) fn permitted_size(size: u64) -> bool {
+    size <= 512 << 20
+        || TRANSLATIONS
+            .iter()
+            .any(|t| t.mirror.is_some_and(|(_, len)| len == size))
 }
 
 pub(super) const UNKNOWN_BUILD: &str =
@@ -109,14 +129,36 @@ fn unpack(file: fs::File, dest: &Path, digest: &str) -> Result<PathBuf> {
     {
         return Err(UNKNOWN_BUILD.into());
     }
+    let mirror = translation(digest).and_then(|t| t.mirror);
     let mut remaining = 512u64 << 20;
     let mut manifest = None;
     let mut names = BTreeSet::new();
-    for i in 0..archive.len() {
+    // Select the mirror from the central directory. Do not open unrelated
+    // executable, movie, DLC or second-platform entries in a multi-layout ZIP.
+    let entries = archive
+        .file_names()
+        .map(|name| name.map(|s| s.into_owned()))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (i, path) in entries.into_iter().enumerate() {
+        let name = path.trim_end_matches('/').to_owned();
+        let name = if let Some((root, _)) = mirror {
+            let Some(target) = name.strip_prefix(root) else {
+                continue;
+            };
+            if !matches!(
+                target.rsplit('.').next(),
+                Some("mbm" | "mbm2" | "bcfnt" | "stex" | "cmp" | "tbb")
+            ) {
+                continue;
+            }
+            format!("romfs/{target}")
+        } else {
+            name
+        };
         let mut entry = archive.by_index(i)?;
-        let name = entry.name()?.trim_end_matches('/').to_owned();
         safe_path(&name)?;
-        if entry.is_symlink()
+        if entry.name()? != path
+            || entry.is_symlink()
             || entry.enclosed_name().is_none()
             || !names.insert(name.to_ascii_lowercase())
             || name
@@ -147,6 +189,25 @@ fn unpack(file: fs::File, dest: &Path, digest: &str) -> Result<PathBuf> {
         remaining -= n;
     }
     if let Some(t) = translation(digest) {
+        if mirror.is_some() {
+            // Check the entire extracted tree before publishing, even when
+            // another language is currently active.
+            let manifest = t.manifest();
+            let parsed: Manifest = toml::from_str(&manifest)?;
+            let mut tree = Sha256::new();
+            for (target, source) in
+                language::collect(dest, parsed.language.as_ref().ok_or("Missing language")?)?
+            {
+                tree.update(target.as_bytes());
+                tree.update([0]);
+                tree.update(Sha256::digest(fs::read(dest.join(source))?));
+            }
+            if format!("{:x}", tree.finalize()) != t.resources {
+                return Err("Unexpected translation resources".into());
+            }
+            fs::write(dest.join("mod.toml"), manifest)?;
+            return Ok(dest.to_owned());
+        }
         let dir = dest.join(format!("{TITLE:016X}"));
         let code = fs::read(dir.join("code.bin"))?;
         if format!("{:x}", Sha256::digest(&code)) != t.code {
@@ -271,15 +332,21 @@ impl<'a> Update<'a> {
 
     pub fn stage(&mut self, mut file: fs::File) -> Result<Package> {
         use std::io::Seek;
+        if let Some(normalized) = normalize_archive(&mut file, &|_| true)? {
+            file = normalized;
+        }
         let packages = self.data.join("mods/packages");
         fs::create_dir_all(&packages)?;
-        if !file.metadata()?.is_file() || file.metadata()?.len() > 512 << 20 {
+        if !file.metadata()?.is_file() || !permitted_size(file.metadata()?.len()) {
             return Err("Expected a mod ZIP up to 512 MiB".into());
         }
         file.rewind()?;
         let mut hash = Sha256::new();
         io::copy(&mut file, &mut hash)?;
         let directory = format!("{:x}", hash.finalize());
+        if file.metadata()?.len() > 512 << 20 && translation(&directory).is_none() {
+            return Err(UNKNOWN_BUILD.into());
+        }
         let target = packages.join(&directory);
         file.rewind()?;
         let tmp = mido::mods::transaction::Staging::new(&packages)?;

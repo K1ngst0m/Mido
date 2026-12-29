@@ -184,6 +184,57 @@ pub fn claim(owners: &mut BTreeMap<String, String>, key: String, m: &Manifest) -
     Ok(())
 }
 
+/// Check the requested slot against public CIA metadata before loading its
+/// payload. A perfectly valid game in the DLC picker is not a damaged file.
+/// Keep the ordinary loader's independent format and content checks.
+pub fn check_addon_slot(path: &Path, expected: u64) -> Result<()> {
+    use zakuro_fs::{Cia, RomImage, TitleKind};
+    let image = RomImage::open(path)?;
+    let needed = match TitleKind::of(expected) {
+        TitleKind::Update => "update",
+        TitleKind::Dlc => "DLC",
+        _ => return Err("Expected an add-on title".into()),
+    };
+    let reject = |reason: &'static str| {
+        crate::support::backend("addon-rejected", reason);
+    };
+    if !Cia::detect(image.data()) {
+        reject("not-cia");
+        return Err(format!(
+            "Choose a {needed} CIA file. Check the file type and that the copy is complete."
+        )
+        .into());
+    }
+    let cia = Cia::read(image.data()).inspect_err(|_| reject("metadata"))?;
+    if cia.kind() != TitleKind::of(expected) {
+        let (label, key) = match cia.kind() {
+            TitleKind::Game => ("a game or other title", "base-or-other"),
+            TitleKind::Update => ("an update", "update"),
+            TitleKind::Dlc => ("DLC", "dlc"),
+            TitleKind::DlpChild => ("a Download Play title", "download-play"),
+        };
+        reject(key);
+        return Err(format!("Selected {label}. Choose the {needed} CIA for this game.").into());
+    }
+    if cia.title_id != expected {
+        reject("title-or-region");
+        return Err(format!(
+            "This {needed} is for a different title or region. Choose the matching USA {needed}."
+        )
+        .into());
+    }
+    if cia
+        .contents
+        .iter()
+        .filter(|c| c.offset.is_some())
+        .any(|c| c.encrypted())
+    {
+        reject("encrypted");
+        return Err(format!("The {needed} CIA is marked as encrypted. Choose a decrypted copy of your USA {needed}.").into());
+    }
+    Ok(())
+}
+
 /// Validate each installed NCCH within its declared extent, even in a
 /// sparse CIA. A title may require a manifest in addition to a valid RomFS.
 pub fn check_dlc(

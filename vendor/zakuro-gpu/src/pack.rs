@@ -455,6 +455,12 @@ impl Pack {
     }
 
     /// Distinct indexed keys and successful first decodes during this run.
+    /// Inspect a known sheet after category filtering without decoding it.
+    /// Derived sheets are deliberately excluded from the installed count.
+    pub fn indexed_sheet(&self, hash: u64) -> bool {
+        self.materials.contains_key(&hash)
+    }
+
     pub fn counts(&self) -> (usize, usize) {
         (self.materials.len(), self.materials.values().filter(|m| m.decoded.load(Ordering::Relaxed)).count())
     }

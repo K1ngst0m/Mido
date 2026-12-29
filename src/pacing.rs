@@ -168,12 +168,13 @@ impl Playback {
             self.ratio_ppm = ((ratio - 1.) * 1e6).round() as i32;
             set_frequency(stream, speed * ratio)?;
         }
+        let target = self.target();
         let accepted = if queued < MAX_BUFFER {
             if self.slow.is_some() {
                 stream.prepare(if speed == 1. { samples } else { &[] })?;
             }
             let output = match &mut self.slow {
-                Some(slow) if speed == 1. => slow.adapt(samples, queued, Instant::now()),
+                Some(slow) if speed == 1. => slow.adapt(samples, queued, Instant::now(), target),
                 Some(slow) => {
                     slow.reset();
                     samples
@@ -241,6 +242,14 @@ impl Playback {
     // the first callback is already due. Bound extra latency on devices
     // requesting unusually large blocks.
     pub fn target(&self) -> usize {
+        if self.slow.is_some() {
+            // The demand callback already bridges long software draws.
+            // Keep only two periods of playable audio ahead of the picture.
+            return self
+                .callback_frames
+                .saturating_mul(2)
+                .clamp((AUDIO_SAMPLE_RATE * 0.040) as usize, PREBUFFER);
+        }
         self.callback_frames
             .saturating_mul(3)
             .clamp(PREBUFFER, (AUDIO_SAMPLE_RATE * 0.080) as usize)
@@ -1095,4 +1104,18 @@ pub fn fast_picture(phase: &mut u8, tenths: u8) -> bool {
     let due = *phase < 10;
     *phase = ((*phase as u16 + 10) % u16::from(tenths.max(10))) as u8;
     due
+}
+
+#[test]
+fn software_audio_latency_is_bounded_by_the_output_period() {
+    let mut p = Playback::default();
+    p.callback_frames = 658;
+    p.renderer(false);
+    assert_eq!(p.target(), 1316);
+    p.callback_frames = 2048;
+    assert_eq!(p.target(), PREBUFFER);
+    p.callback_frames = 32;
+    assert_eq!(p.target(), (AUDIO_SAMPLE_RATE * 0.040) as usize);
+    p.renderer(true);
+    assert_eq!(p.target(), PREBUFFER);
 }

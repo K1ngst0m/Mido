@@ -36,8 +36,7 @@ impl Scene {
             let bytes = fs::read(path)?;
             let stamp = bytes.get(..8).ok_or("Truncated scene")?;
             scene.start = u64::from_le_bytes(stamp.try_into()?);
-            system.load_state(&bytes[8..])?;
-            localize(&mut system.services.fs)?;
+            restore_local(system, &bytes[8..])?;
             println!("resumed_at={}", scene.start);
         }
         Ok(scene)
@@ -78,6 +77,13 @@ fn remap(path: &Path, user: &Path) -> Result<PathBuf> {
         return Err("Invalid path in replay checkpoint".into());
     }
     Ok(user.join(suffix))
+}
+
+/// Restore a locally generated state, binding every writable archive to
+/// the current session. On failure discard the guest before running it.
+pub fn restore_local(system: &mut System, bytes: &[u8]) -> Result<()> {
+    system.load_state(bytes)?;
+    localize(&mut system.services.fs)
 }
 
 fn localize(fs: &mut FsState) -> Result<()> {

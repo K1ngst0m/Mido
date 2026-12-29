@@ -1,7 +1,9 @@
 //! Keep the device fed when the software rasterizer cannot run in real time.
 //! Adapt only the copy sent to SDL. A second copy of a short matching waveform
 //! is crossfaded into the original, preserving pitch and both stereo channels.
-use super::{Instant, AUDIO_SAMPLE_RATE, MAX_BUFFER, PREBUFFER};
+#[cfg(test)]
+use super::PREBUFFER;
+use super::{Instant, AUDIO_SAMPLE_RATE, MAX_BUFFER};
 type Stereo = [i16; 2];
 
 #[derive(Default)]
@@ -23,6 +25,7 @@ impl Slow {
         input: &'a [Stereo],
         queued: usize,
         now: Instant,
+        target: usize,
     ) -> &'a [Stereo] {
         let Some(last) = self.last.replace(now) else {
             return input;
@@ -43,7 +46,7 @@ impl Slow {
         }
         // Leave space for catch-up ticks after a movie or a slow draw.
         // SDL handles the unpredictable remainder only on actual demand.
-        let wanted = PREBUFFER.saturating_sub(queued).min(input.len() * 4);
+        let wanted = target.saturating_sub(queued).min(input.len() * 4);
         if wanted < input.len() + 96 {
             return input;
         }
@@ -115,15 +118,15 @@ fn slow_pairs_only_and_no_debt_after_pause() {
     let pcm = [[123, -567]; 480];
     for ms in [0, 17, 16, 17, 17, 95, 1, 17, 16, 17, 16, 17, 16, 90, 1] {
         now += Duration::from_millis(ms);
-        assert_eq!(slow.adapt(&pcm, 0, now), pcm);
+        assert_eq!(slow.adapt(&pcm, 0, now, PREBUFFER), pcm);
     }
     now += Duration::from_millis(90);
-    let stretched = slow.adapt(&pcm, 0, now).len();
+    let stretched = slow.adapt(&pcm, 0, now, PREBUFFER).len();
     assert!(stretched > pcm.len() && stretched <= PREBUFFER);
-    assert_eq!(slow.adapt(&pcm, PREBUFFER, now), pcm);
-    assert_eq!(slow.adapt(&pcm, MAX_BUFFER, now), pcm);
+    assert_eq!(slow.adapt(&pcm, PREBUFFER, now, PREBUFFER), pcm);
+    assert_eq!(slow.adapt(&pcm, MAX_BUFFER, now, PREBUFFER), pcm);
     slow.reset();
-    assert_eq!(slow.adapt(&pcm, 0, now), pcm);
+    assert_eq!(slow.adapt(&pcm, 0, now, PREBUFFER), pcm);
 }
 
 // SDL owns the audio thread. Stream destruction synchronizes with the last

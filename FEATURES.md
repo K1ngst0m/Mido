@@ -107,7 +107,7 @@ The IV games include [the framework](adapters/framework.rs) in [Dagda's mods mod
 |---|---|---|---|---|
 | [Fixed clock and HID replay](vendor/zakuro-core/src/replay.rs) · `Replay` | Tool | Tool | Tool | All three open recordings. Match the raw input path and the original starting tree. |
 | [HID capture](vendor/zakuro-core/src/replay.rs) · `Recorder` | Tool | Tool | Tool | The IV games use the [HID adapter](adapters/hid.rs) for a new recording in an explicit desktop profile. [Demonica][sj-main] also supports takeover. Keep recordings out of player integrations. |
-| [Headless scene checkpoints](src/scene.rs) | Tool | Tool | Tool | `Scene::begin` and `finish_frame` relocate open file handles. Pair with matching disk state and allow presentation warm-up. |
+| [Headless scene checkpoints](src/scene.rs) | Tool | Tool | Tool | `Scene::begin` and `finish_frame` relocate open file handles. Masakado also uses `restore_local` for local quick saves, after checking build, content and user tree. Test cold restart and refusal on a changed tree. Pair with matching disk state and allow presentation warm-up. |
 | [Frame telemetry](src/metrics.rs) · `Trace`, `Tick` | Tool | Tool | Tool | `mido.tsv` tracks present intervals, work, audio reserve and drops. Monitor scanout needs separate measurement. |
 | [Texture telemetry](src/metrics.rs) · `texture_summary` | Tool | Tool | Tool | Check total decodes and Demonica’s separate managed-library count. Font and donor decodes can inflate totals. |
 | [Paired regressions](scripts/regress-pair.py) | Tool | Tool | Specific | IV and IVA fixture paths and clock checks. Add a separate campaign driver before using with Demonica. |
@@ -159,7 +159,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 
 - **Persistent generated assets.** [Demonica’s pack][sj-cache] uses a directory, lock and verified masks. [The shared cache](src/cache.rs) also supports bounded individual derivatives. Use versioned inputs including the effective source bytes, rendering parameters affecting output and generator identity. Keep disposable files in the local profile outside user trees, cloud saves, backups and packages.
 - **Replay video.** [Demonica's exporter][sj-capture] combines rendered frames and guest audio. Extract the encoder pipe, temporary file cleanup and final mux when needed. Preserve each compositor's pixels and guest sample count. [Dagda's film code][da-film] plays in-game movies.
-- **Launcher achievements.** [Dagda][da-ach] is the reference for SDK lifetime and eligibility. Share a transport only with another verified consumer. Game rules own event detection, save previews and unlock conditions. Replays and diagnostics must stay isolated from profiles.
+- **Launcher achievements.** The [SDK channel](adapters/achievements.rs) provides startup, eligibility, events and shutdown for the local Dagda and Masakado candidates. The pinned [Dagda implementation][da-ach] is the baseline. Demonica has no SDK channel. Compare standalone Test Mode events with actual battle transitions and exercise a simulated launcher session without a player profile. Game rules own event detection, save previews and unlock conditions. Replays and diagnostics must stay isolated from profiles.
 - **Discord presence.** [Masakado][ma-presence] owns the public implementation at this snapshot. Reuse the IPC worker, reconnect and shutdown behavior after checking pending engine work. Keep opt-in policy, app IDs and game status text local.
 - **Developer capture.** [Demonica's LCD review][sj-review] replays paired pictures through its layout. A shared fixture reader and report can help other games. Verify live inputs and presentation history separately.
 
@@ -230,8 +230,19 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [sj-unpack]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/compression.rs
 [ma-entry]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/ui/entry.rs
 
+### Candidate adapters awaiting adoption
+
+- [Package import](adapters/install.rs) and the [picker](adapters/package_menu.rs) distinguish executable translations in IV from the text mirror in Apocalypse. A known large ZIP must match its registered size and digest. Verify the selected language, the unpacked tree digest and the active script and font in a replay. The text mirror excludes scripts, guest code, movies, the packed archive and DLC.
+- [Add-on selection](src/mods/mod.rs) checks the selected CIA slot by title kind, region and content flags in Masakado. Exercise swapped files and correct inputs through setup. The loader still checks payloads.
+- [Texture lookup](vendor/zakuro-gpu/src/pack.rs) exposes indexed sheets for Dagda diagnostics. Check actual decodes and missing digit glyphs independently. Compare [HD dialogue spacing](vendor/zakuro-gpu/src/raster/hardware/dialogue.rs) in IV to a same-frame HD-off control.
+
+- [Catalog](src/i18n.rs) includes Russian host messages. Dagda offers independent text and interface choices. Verify a fresh title screen, loaded slot and NPC text. Rebuild the embedded menu subset when coverage changes.
+- [Install](adapters/install.rs) calls a game-specific archive normalizer. Only Masakado recognizes the selected armor, dialogue and USA 1.0 UDE releases. Check BPS and IPS equality, [extended code layout](vendor/zakuro-core/src/loader.rs) and [self-process guest memory calls](vendor/zakuro-core/src/kernel/svc.rs) on a cold boot to battle. Other titles keep the ordinary install path via a no-op normalize_archive hook. Add this hook before updating the Demonica pin.
+- [Local scene restore](src/scene.rs) remaps writable handles. Masakado checks the executable, profile and save tree before loading a private field state. Test a second process and a changed save directory.
+- [Event channel](adapters/achievements.rs) handles Masakado and Dagda launcher events. Use isolated Test Mode and check progression against a loaded baseline. Demonica remains on its existing pin. Never attach automated playback to a player session.
+
 ### Interrupted graphics sessions and software audio
 
 [Startup](src/presenter.rs) can try a separate GPU device on the next interactive launch after an interrupted shared startup, then software if the independent device also fails. The IV opening after name confirmation signals a second vulnerable interval. A normal exit clears the recovery path. Explicit `MIDO_RENDERER=shared`, `upload` or `software` selects the starting mode for diagnosis. Preserve the original report and compare the effective guest renderer.
 
-[Playback](src/pacing.rs) enables [waveform overlap](src/pacing/slow.rs) only for a software guest renderer running below real time at normal speed. All three adapters report the actual backend after boot. Check a slow section and the return to ordinary playback with an isolated output device. The guest audio trace is recorded before this correction.
+[Playback](src/pacing.rs) enables [waveform overlap](src/pacing/slow.rs) only for a software guest renderer running below real time at normal speed. All three adapters report the actual backend after boot. Check a slow section and the return to ordinary playback with an isolated output device. The software path targets two callbacks within 40 to 64 ms. Measure the sink and the source separately. The guest audio trace is recorded before this correction.
