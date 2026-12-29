@@ -1186,6 +1186,36 @@ const PARALLEL_VERTICES: usize = 512;
 /// the fewest vertices each thread takes at a time, whole batches of the shader's
 const PARALLEL_CHUNK: usize = 64;
 
+/// shades a sprite's corners: clip position, colour and first texture coords of each
+pub(crate) fn shade_sprite(registers: &[u32], unit: &ShaderUnit, vertices: &[[Vec4; 16]]) -> Vec<([f32; 4], [f32; 4], [f32; 2])> {
+    let count = ((registers[REG_VS_ATTRIBUTE_COUNT] & 0xF) + 1) as usize;
+    let inputs: Vec<_> = vertices
+        .iter()
+        .map(|attributes| map_inputs(registers, REG_VS_BLOCK, &attributes[..count]))
+        .collect();
+    let map = read_output_map(registers);
+    let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
+    shader::run_vertices(unit, &inputs)
+        .iter()
+        .map(|outputs| {
+            // the map counts the enabled output registers, not all of them
+            let value = |slot: Option<(usize, usize)>| match slot {
+                None => 1.,
+                Some((attribute, component)) => (0..shader::OUTPUT_REGISTERS)
+                    .filter(|r| mask == 0 || mask & (1 << r) != 0)
+                    .nth(attribute)
+                    .map_or(0., |register| outputs[register][component]),
+            };
+            let t0 = map.texcoords[0];
+            (
+                map.position.map(|slot| value(Some(slot))),
+                map.color.map(value),
+                [value(t0[0]), value(t0[1])],
+            )
+        })
+        .collect()
+}
+
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
     let mask = registers[REG_VS_OUTPUT_MASK];
     shade_with(inputs, |chunk| shader::run_vertices(unit, chunk).into_iter().map(|v| pack_outputs(&v, mask)).collect())

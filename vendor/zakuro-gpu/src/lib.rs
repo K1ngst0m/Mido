@@ -4,6 +4,8 @@ pub mod backend;
 pub mod blend;
 #[cfg(feature = "vulkan")]
 mod device;
+mod sprites;
+pub use sprites::{Sprite, SpriteCapture};
 #[cfg(feature = "vulkan")]
 mod instance;
 mod pattern;
@@ -204,6 +206,7 @@ pub struct Gpu {
     pub quad_midpoint: Option<QuadMidpoint>,
     /// Optional presentation transform, applied to transient attributes only.
     pub draw_uniforms: Option<DrawUniforms>,
+    sprites: Option<Box<sprites::Sprites>>,
     pub immediate_transform: Option<(f32, ImmediateTransform)>,
     /// Series-wide sprite fit after the game has observed the guest quad.
     pub sprite_transform: Option<(f32, ImmediateTransform)>,
@@ -272,6 +275,7 @@ impl Gpu {
             fixed_attribute_words: 0,
             immediate: Immediate::default(),
             draw_uniforms: None,
+            sprites: Default::default(),
             immediate_transform: None,
             quad_midpoint: None,
             sprite_transform: None,
@@ -761,6 +765,22 @@ impl Gpu {
         self.scout = Some(scout);
     }
 
+    /// Opt in only for titles that project the lower screen onto a host HUD.
+    pub fn capture_lower_sprites(&mut self, rules: SpriteCapture) {
+        self.sprites = Some(Box::new(sprites::Sprites::new(rules)));
+    }
+
+    /// The effect sprites of the lower screen's last finished frame.
+    pub fn lower_sprites(&self) -> std::sync::Arc<Vec<Sprite>> {
+        self.sprites.as_ref().map(|s| s.shown.clone()).unwrap_or_default()
+    }
+
+    /// Where the lower screen's last finished frame put its portraits, the
+    /// top left of each in screen pixels.
+    pub fn lower_portraits(&self) -> &[[f32; 2]] {
+        self.sprites.as_ref().map_or(&[], |s| s.portraits.as_slice())
+    }
+
     /// draws on the host's GPU from now on instead of in software, and says which GPU that is
     /// scale is how many times the console's res it draws at, for sharper pictures
     /// on the device of a Vulkan presenter (when it gives one) the screens get shown straight from the images drawn
@@ -856,6 +876,9 @@ impl Gpu {
             hardware.clear_staging();
         }
         let drawn = pack.is_some();
+        if let Some(sprites) = self.sprites.as_mut() {
+            sprites.reset();
+        }
         self.resources.textures.set_pack(pack);
         drawn
     }
@@ -1387,6 +1410,9 @@ impl Gpu {
             return;
         }
         self.draw_calls += 1;
+        if let Some(sprites) = self.sprites.as_mut() {
+            sprites.pass(&self.internal);
+        }
         renderer.draw(DrawCall {
             indexed,
             registers: &self.internal,
@@ -1479,6 +1505,16 @@ impl Gpu {
         self.draw_calls += 1;
         self.vertices_drawn += vertices.len() as u64;
         self.prepare_shaders();
+        if let Some(sprites) = self.sprites.as_mut() {
+            sprites.pass(&self.internal);
+            sprites.see(
+                &self.internal,
+                memory,
+                &self.vertex_shader,
+                &vertices,
+                self.resources.textures.pack.as_ref(),
+            );
+        }
         for (factor, transform) in [self.immediate_transform, self.sprite_transform].into_iter().flatten() {
             transform(factor, &self.internal, &self.vertex_shader, &mut vertices);
         }
