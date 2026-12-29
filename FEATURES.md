@@ -4,13 +4,13 @@ Search by feature before writing a new implementation. Check both the [engine en
 
 ## Snapshot
 
-Public main branches reviewed on 2026-12-28 against [Mido a4658a9](https://github.com/K1ngst0m/Mido/commit/a4658a98d5425feb3f34b91c7fa1eb0b57f3b4dc). The game links freeze the audited code. The Mido links follow this guide. Release tags can pin different versions.
+Public main branches reviewed on 2026-12-29 against [Mido 04354e1](https://github.com/K1ngst0m/Mido/commit/04354e15410f2df8c20744e25d075ca43fd05939). The game links freeze the audited code. The Mido links follow this guide. Release tags can pin different versions.
 
 | Game at review | Mido pin | Release tag and its Mido pin at review |
 |---|---|---|
-| [Dagda](https://github.com/K1ngst0m/Dagda/tree/5061277298bb2402d93c11273c581a51caca53d0) | `5bfa7a5` | [v0.4.1](https://github.com/K1ngst0m/Dagda/tree/v0.4.1) · `5bfa7a5` |
-| [Masakado](https://github.com/K1ngst0m/Masakado/tree/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4) | `a4658a9` | [v0.3.2](https://github.com/K1ngst0m/Masakado/tree/v0.3.2) · `5bfa7a5` |
-| [Demonica](https://github.com/K1ngst0m/Demonica/tree/2aee45c19c3ceeabc117d6c017d086ce8343fbe6) | `5bfa7a5` | [v0.1.3-preview](https://github.com/K1ngst0m/Demonica/tree/v0.1.3-preview) · `5bfa7a5` |
+| [Dagda](https://github.com/K1ngst0m/Dagda/tree/a6bb5504542f702ad1961c001d6c401e35fefa2f) | `04354e1` | [v0.4.1](https://github.com/K1ngst0m/Dagda/tree/v0.4.1) · `5bfa7a5` |
+| [Masakado](https://github.com/K1ngst0m/Masakado/tree/8698c1124c2b58f369b5a1a6e42484f2fbde1aff) | `04354e1` | [v0.3.2](https://github.com/K1ngst0m/Masakado/tree/v0.3.2) · `5bfa7a5` |
+| [Demonica](https://github.com/K1ngst0m/Demonica/tree/d0170e449dc2c9b12a9d513ddf68acf628debebd) | `5bfa7a5` | [v0.1.3-preview](https://github.com/K1ngst0m/Demonica/tree/v0.1.3-preview) · `5bfa7a5` |
 
 **Used** means a production path reaches the shared implementation, sometimes behind a setting or hardware check. **Part** means only the named subset is shared. **Local** means a distinct game implementation. **Open** means the pin has an entry point with no matching call found and a plausible use worth checking. **Pin** means that version lacks the capability. **Specific** means the format, platform or design has no established need here. **Tool** indicates test or developer support. These are source findings. A call site alone establishes neither performance nor a shipped default.
 
@@ -31,7 +31,7 @@ See [manual checks and issue evidence](REGRESSION.md) for the scope of the lates
 | [AOT image I/O](vendor/zakuro-aot/src/runtime.rs) · `AotImage::write_to`, `LoadedAot::read_streaming` | Open | Open | Open | All three currently compile the title at startup. Serialization exists. A safe, compatible persistent cache would require more work. |
 | [System](vendor/zakuro-core), [common types](vendor/zakuro-common) and [filesystem](vendor/zakuro-fs) | Used | Used | Used | Boot, input, services, audio, archives and layered files. Games select content, DLC and data roots. |
 | [GPU](vendor/zakuro-gpu) rendering, scale and interpolation | Used | Used | Used | [Device controls](vendor/zakuro-gpu/src/lib.rs) and [draw matching](vendor/zakuro-gpu/src/interpolation.rs). Keep HUD exclusions and scene detection local. |
-| [Lower-screen sprite capture](vendor/zakuro-gpu/src/sprites.rs) · `Gpu::capture_lower_sprites` | Pin | Used | Pin | [Masakado][ma-main] enables capture outside console mode and supplies portrait dimensions and effect hashes for the battle HUD. Compare hits, healing and party changes with the lower screen, including texture-pack changes. |
+| [Lower-screen sprite capture](vendor/zakuro-gpu/src/sprites.rs) · `Gpu::capture_lower_sprites` | Open | Used | Pin | Dagda has the API but no active caller. [Masakado][ma-main] enables capture outside console mode and supplies portrait dimensions and effect hashes for the battle HUD. Compare hits, healing and party changes with the lower screen, including texture-pack changes. |
 | [Vulkan pipeline cache](vendor/zakuro-gpu/src/raster/hardware.rs) and [vertex warm-up](vendor/zakuro-gpu/src/raster/hardware/warm.rs) | Used | Used | Used | [Hardware startup](vendor/zakuro-core/src/loader.rs) activates this path with caching available. Keep title, device and driver compatibility. The vertex cache stores translation inputs. |
 | [Fragment pipeline warm-up](vendor/zakuro-gpu/src/raster/hardware/fragments.rs) · `Gpu::prewarm_fragments` | Used | Used | Used | [Dagda][da-main], [Masakado][ma-main] and [Demonica][sj-main] supply a title profile and the active layer attachment at desktop boot. Applies to CPU-placed geometry on dynamic-blend Vulkan devices, including hybrid rendering on Deck. See [collecting profiles](#fragment-profiles). |
 | [Scissor and viewport](vendor/zakuro-gpu/src/raster.rs) · [registers](vendor/zakuro-gpu/src/registers.rs) | Used | Used | Used | Includes the last pixel and distinguishes adjacent draws. |
@@ -150,7 +150,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 | Launcher setup · [Dagda][da-setup], [Masakado][ma-setup], [Demonica][sj-setup] | Use [profile](src/profile.rs) for single-line input errors and [Batch::receipt](src/mods/transaction.rs) for transactional setup metadata. | Keep title revision and optional file rules local. Test a wrong optional input, then confirm that installation, the prior receipt and saves survive a failed retry. |
 | Settings and launcher · [Dagda][da-launch], [Masakado][ma-launch], [Demonica][sj-launch] | Use [profile](src/profile.rs) for host paths and editable TOML reads. Stage writes with [stage_text](src/mods/transaction.rs). Dagda deserializes typed settings and retains unknown fields. | [Dagda][da-prefs] flattens unknown fields. [Masakado][ma-settings] and [Demonica][sj-settings] edit documents. Preserve defaults, legacy keys, CLI precedence, Big Picture session state and both Demonica save roots. |
 | Controller and window lifecycle · [Dagda][da-desktop], [Masakado][ma-desktop], [Demonica][sj-desktop] | Use [input](src/input.rs) for focus recovery, held keys and controller reconnection. Keep live mouse capture and per-title shortcuts with the caller. | Camera capture, right-stick actions, held actions and the first click after changing device depend on live game state. Use focused SDL windows. |
-| Fast-forward · [Dagda][da-speed], [Masakado][ma-pacing], [Demonica][sj-speed] | Use [pacing](src/pacing.rs) for fractional display phases, submit timing and FIFO recovery. | Dagda carries a missed draw when late. Masakado alternates at 2×. Demonica has right-stick input and audio drain. A benchmark requiring every picture cannot validate skipping. |
+| Fast-forward · [Dagda][da-speed], [Masakado][ma-pacing], [Demonica][sj-speed] | Use [pacing](src/pacing.rs) for fractional display phases, submit timing and FIFO recovery. | Dagda carries a missed draw when late. Masakado uses the shared picture phase for global 1.5×, 2×, 2.5× and 3× acceleration. Demonica has right-stick input and audio drain. A benchmark requiring every picture cannot validate skipping. |
 | [IV texture manager](adapters/pack_menu.rs) and [Demonica jobs][sj-texture-menu] | Use [ImportJob](adapters/textures/library.rs) for cancellation, progress and result ownership. | Demonica hot-loads before commit and remounts the previous art on failure. Test cancel, immediate retry, failed publication and restart. |
 | [Dagda DLC][da-dlc] and [Masakado add-ons][ma-addons] | Use [check_dlc](src/mods/mod.rs) for bounded partition validation and title checks before mounting. | Title IDs, updates, expected executable and quest tables vary. Verify optional inputs one at a time. |
 | [IV backup UI][ma-history] and [Demonica history][sj-history] | Use [timestamp](src/saves.rs) to interpret backup IDs. Render the list and slot metadata in each game. | Preview metadata, recovery ordering, overwrite warnings and campaign isolation are game decisions. |
@@ -159,7 +159,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 
 - **Persistent generated assets.** [Demonica’s pack][sj-cache] uses a directory, lock and verified masks. [The shared cache](src/cache.rs) also supports bounded individual derivatives. Use versioned inputs including the effective source bytes, rendering parameters affecting output and generator identity. Keep disposable files in the local profile outside user trees, cloud saves, backups and packages.
 - **Replay video.** [Demonica's exporter][sj-capture] combines rendered frames and guest audio. Extract the encoder pipe, temporary file cleanup and final mux when needed. Preserve each compositor's pixels and guest sample count. [Dagda's film code][da-film] plays in-game movies.
-- **Launcher achievements.** The [SDK channel](adapters/achievements.rs) provides startup, eligibility, events and shutdown for the local Dagda and Masakado candidates. The pinned [Dagda implementation][da-ach] is the baseline. Demonica has no SDK channel. Compare standalone Test Mode events with actual battle transitions and exercise a simulated launcher session without a player profile. Game rules own event detection, save previews and unlock conditions. Replays and diagnostics must stay isolated from profiles.
+- **Launcher achievements.** The [SDK channel](adapters/achievements.rs) provides startup, eligibility, events and shutdown for [Dagda][da-ach] and [Masakado][ma-ach]. Demonica has no SDK channel. Compare standalone Test Mode events with actual battle transitions and exercise a simulated launcher session without a player profile. Game rules own event detection, save previews and unlock conditions. Replays and diagnostics must stay isolated from profiles.
 - **Discord presence.** [Masakado][ma-presence] owns the public implementation at this snapshot. Reuse the IPC worker, reconnect and shutdown behavior after checking pending engine work. Keep opt-in policy, app IDs and game status text local.
 - **Developer capture.** [Demonica's LCD review][sj-review] replays paired pictures through its layout. A shared fixture reader and report can help other games. Verify live inputs and presentation history separately.
 
@@ -170,67 +170,68 @@ These shared entry points serve the pinned ports. Validate each caller independe
 3. Run `python3 scripts/check-features.py`. The [offline check](scripts/check-features.py) covers shared Rust modules, adapters, script files, vendored crates and local links. With the three named repositories under one directory, run `python3 scripts/check-features.py --games /path/to/checkouts` to check the referenced commits, source paths and current HEAD pins. Manual review still owns runtime gates and suitability.
 4. Use matching private recordings, baselines and save copies. Compare each game to itself. Test Redux and Classic separately. Keep assets, saves and local paths out of the guide. Follow [the verification rules](AGENTS.md) before changing behavior.
 
-[da-ach]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/achievements.rs
-[da-assets]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/ui/assets.rs
-[da-desktop]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/desktop.rs
-[da-dlc]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/dlc.rs
-[da-engine]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/engine.rs
-[da-film]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/film.rs
-[da-import]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/saves/emulator.rs
-[da-launch]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/recomplauncher.json
-[da-main]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/main.rs
-[da-mesh]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/display.rs
-[da-mods]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/mods/mod.rs
-[da-package]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/scripts/package.py
-[da-prefs]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/preferences.rs
-[da-proj]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/projection.rs
-[da-setup]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/setup.rs
-[da-speed]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/desktop/speed.rs
-[da-textures]: https://github.com/K1ngst0m/Dagda/blob/5061277298bb2402d93c11273c581a51caca53d0/src/mods/textures.rs
-[ma-addons]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/addons.rs
-[ma-art]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/iv_art.rs
-[ma-bind]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/desktop/bindings.rs
-[ma-desktop]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/desktop.rs
-[ma-engine]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/iv.rs
-[ma-history]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/saves/browser.rs
-[ma-launch]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/recomplauncher.json
-[ma-main]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/main.rs
-[ma-mods]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/mods.rs
-[ma-pacing]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/pacing.rs
-[ma-package]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/scripts/package.py
-[ma-packages]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/packages.rs
-[ma-presence]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/presence.rs
-[ma-proj]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/projection.rs
-[ma-saves]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/saves.rs
-[ma-settings]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/settings.rs
-[ma-setup]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/setup.rs
-[sj-art]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/ds/art.rs
-[sj-bind]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop/bindings.rs
-[sj-boost]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/boost.rs
-[sj-cache]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/hd_font/cache.rs
-[sj-capture]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/capture.rs
-[sj-desktop]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop.rs
-[sj-engine]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/redux.rs
-[sj-field]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/field/motion.rs
-[sj-history]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop/menu/history.rs
-[sj-import]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/backups/import.rs
-[sj-language]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop/menu/language.rs
-[sj-launch]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/recomplauncher.json
-[sj-main]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/main.rs
-[sj-mbm]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/packages/mbm.rs
-[sj-package]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/scripts/package.py
-[sj-packages]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/packages.rs
-[sj-packs]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/packs.rs
-[sj-review]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/review.rs
-[sj-settings]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/settings.rs
-[sj-setup]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/setup.rs
-[sj-speed]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop/speed.rs
-[sj-subset]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/scripts/subset-menu.py
-[sj-texture-menu]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/desktop/menu/textures.rs
-[sj-unpack]: https://github.com/K1ngst0m/Demonica/blob/2aee45c19c3ceeabc117d6c017d086ce8343fbe6/src/compression.rs
-[ma-entry]: https://github.com/K1ngst0m/Masakado/blob/0c97c9d638e7c3fc3bbb940ce9b7e8d5ec3208b4/src/ui/entry.rs
+[ma-ach]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/achievements.rs
+[da-ach]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/achievements.rs
+[da-assets]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/ui/assets.rs
+[da-desktop]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/desktop.rs
+[da-dlc]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/dlc.rs
+[da-engine]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/engine.rs
+[da-film]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/film.rs
+[da-import]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/saves/emulator.rs
+[da-launch]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/recomplauncher.json
+[da-main]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/main.rs
+[da-mesh]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/display.rs
+[da-mods]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/mods/mod.rs
+[da-package]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/scripts/package.py
+[da-prefs]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/preferences.rs
+[da-proj]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/projection.rs
+[da-setup]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/setup.rs
+[da-speed]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/desktop/speed.rs
+[da-textures]: https://github.com/K1ngst0m/Dagda/blob/a6bb5504542f702ad1961c001d6c401e35fefa2f/src/mods/textures.rs
+[ma-addons]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/addons.rs
+[ma-art]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/iv_art.rs
+[ma-bind]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/desktop/bindings.rs
+[ma-desktop]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/desktop.rs
+[ma-engine]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/iv.rs
+[ma-history]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/saves/browser.rs
+[ma-launch]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/recomplauncher.json
+[ma-main]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/main.rs
+[ma-mods]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/mods.rs
+[ma-pacing]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/pacing.rs
+[ma-package]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/scripts/package.py
+[ma-packages]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/packages.rs
+[ma-presence]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/presence.rs
+[ma-proj]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/projection.rs
+[ma-saves]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/saves.rs
+[ma-settings]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/settings.rs
+[ma-setup]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/setup.rs
+[sj-art]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/ds/art.rs
+[sj-bind]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/desktop/bindings.rs
+[sj-boost]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/boost.rs
+[sj-cache]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/hd_font/cache.rs
+[sj-capture]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/capture.rs
+[sj-desktop]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/desktop.rs
+[sj-engine]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/redux.rs
+[sj-field]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/field/motion.rs
+[sj-history]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/desktop/menu/history.rs
+[sj-import]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/backups/import.rs
+[sj-language]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/desktop/menu/language.rs
+[sj-launch]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/recomplauncher.json
+[sj-main]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/main.rs
+[sj-mbm]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/packages/mbm.rs
+[sj-package]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/scripts/package.py
+[sj-packages]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/packages.rs
+[sj-packs]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/packs.rs
+[sj-review]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/review.rs
+[sj-settings]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/settings.rs
+[sj-setup]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/setup.rs
+[sj-speed]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/desktop/speed.rs
+[sj-subset]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/scripts/subset-menu.py
+[sj-texture-menu]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/desktop/menu/textures.rs
+[sj-unpack]: https://github.com/K1ngst0m/Demonica/blob/d0170e449dc2c9b12a9d513ddf68acf628debebd/src/compression.rs
+[ma-entry]: https://github.com/K1ngst0m/Masakado/blob/8698c1124c2b58f369b5a1a6e42484f2fbde1aff/src/ui/entry.rs
 
-### Candidate adapters awaiting adoption
+### IV and Apocalypse integration checks
 
 - [Package import](adapters/install.rs) and the [picker](adapters/package_menu.rs) distinguish executable translations in IV from the text mirror in Apocalypse. A known large ZIP must match its registered size and digest. Verify the selected language, the unpacked tree digest and the active script and font in a replay. The text mirror excludes scripts, guest code, movies, the packed archive and DLC.
 - [Add-on selection](src/mods/mod.rs) checks the selected CIA slot by title kind, region and content flags in Masakado. Exercise swapped files and correct inputs through setup. The loader still checks payloads.
@@ -239,7 +240,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 - [Catalog](src/i18n.rs) includes Russian host messages. Dagda offers independent text and interface choices. Verify a fresh title screen, loaded slot and NPC text. Rebuild the embedded menu subset when coverage changes.
 - [Install](adapters/install.rs) calls a game-specific archive normalizer. Only Masakado recognizes the selected armor, dialogue and USA 1.0 UDE releases. Check BPS and IPS equality, [extended code layout](vendor/zakuro-core/src/loader.rs) and [self-process guest memory calls](vendor/zakuro-core/src/kernel/svc.rs) on a cold boot to battle. Other titles keep the ordinary install path via a no-op normalize_archive hook. Add this hook before updating the Demonica pin.
 - [Local scene restore](src/scene.rs) remaps writable handles. Masakado checks the executable, profile and save tree before loading a private field state. Test a second process and a changed save directory.
-- [Event channel](adapters/achievements.rs) handles Masakado and Dagda launcher events. Use isolated Test Mode and check progression against a loaded baseline. Demonica remains on its existing pin. Never attach automated playback to a player session.
+- [Event channel](adapters/achievements.rs) handles Masakado and Dagda launcher events. Use isolated Test Mode and check progression against a loaded baseline. Demonica remains on its previous engine pin. Never attach automated playback to a player session.
 
 ### Interrupted graphics sessions and software audio
 
