@@ -420,6 +420,10 @@ impl Active {
                         return Err(format!("Incompatible replacement executable for {id}").into());
                     }
                     replacement = Some(bytes);
+                } else if let Some(image) = extended_patch(&bytes, base)? {
+                    if replacement.replace(image).is_some() {
+                        return Err("Conflicting replacement executables".into());
+                    }
                 } else {
                     patches.add_file(id, &bytes, base)?;
                 }

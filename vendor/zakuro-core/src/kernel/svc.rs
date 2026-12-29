@@ -34,7 +34,7 @@ fn invalid_handle(system: &mut System, handle: u32, what: &str) -> u32 {
 /// ones that map memory, start or end threads or the process,
 /// reach services (they load code) or aren't implemented stop the code and the step runs them
 pub fn in_place(number: u32) -> bool {
-    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x35 | 0x37..=0x3A | 0x3D | 0x54..=0x56)
+    matches!(number, 0x02 | 0x0A..=0x0C | 0x11 | 0x13..=0x1D | 0x21..=0x25 | 0x27 | 0x28 | 0x2A | 0x2B | 0x33 | 0x35 | 0x37..=0x3A | 0x3D | 0x54..=0x56)
 }
 
 /// runs one supervisor call
@@ -89,7 +89,9 @@ pub fn dispatch(system: &mut System, number: u32) {
         0x2B => get_process_info(system),
         0x2D => connect_to_port(system),
         0x32 => send_sync_request(system),
+        0x33 => open_process(system),
         0x35 => get_process_id(system),
+        0x70 => protect_process_text(system),
         0x37 => get_thread_id(system),
         0x38 => get_resource_limit(system),
         0x39 => get_resource_limit_limit_values(system),
@@ -1019,6 +1021,47 @@ fn get_process_info(system: &mut System) {
     system.cpu.regs[2] = (value >> 32) as u32;
 }
 
+// Only the calling guest exists in this kernel. Return an ordinary
+// closable guest handle, never a handle to a host process.
+fn open_process(system: &mut System) {
+    if system.cpu.regs[1] != system.kernel.process_id {
+        system.cpu.regs[0] = errors::INVALID_HANDLE.0;
+        system.cpu.regs[1] = 0;
+        return;
+    }
+    system.cpu.regs[1] = CURRENT_PROCESS;
+    duplicate_handle(system);
+}
+
+// ControlProcessMemory subset used by extended guest images. Mark a
+// page-aligned part of a single existing guest mapping read/execute.
+// Splitting the mapping keeps the surrounding data writable.
+fn protect_process_text(system: &mut System) {
+    let handle = system.cpu.regs[0];
+    if system.kernel.resolve(handle) != Some(system.kernel.process_object()) {
+        system.cpu.regs[0] = errors::INVALID_HANDLE.0;
+        return;
+    }
+    let addr = system.cpu.regs[1];
+    let size = system.cpu.regs[3];
+    if system.cpu.regs[4] != MEMOP_PROTECT || system.cpu.regs[5] != 5 || system.cpu.regs[2] != 0 {
+        system.cpu.regs[0] = errors::INVALID_ENUM_VALUE.0;
+        return;
+    }
+    system.cpu.regs[0] = errors::INVALID_ADDRESS.0;
+    if size == 0 || (addr | size) & (PAGE_SIZE - 1) != 0 {
+        return;
+    }
+    let Some(m) = system.memory.mapping_at(addr).copied() else { return };
+    let offset = addr - m.base;
+    if size > m.size - offset || !m.permission.contains(Permission::READ) {
+        return;
+    }
+    system.memory.unmap(addr, size);
+    system.memory.map(addr, m.paddr + offset, size, Permission::RX, m.state);
+    system.cpu.regs[0] = 0;
+}
+
 fn get_process_id(system: &mut System) {
     let handle = system.cpu.regs[1];
     let _ = handle;
@@ -1143,12 +1186,41 @@ impl super::Kernel {
 /// addr a thread returns to when its entry point falls off the end
 pub const THREAD_EXIT_ADDRESS: VAddr = THREAD_EXIT_MAGIC;
 
-/// unused placeholder keeping CURRENT_PROCESS referenced till process handles get wired up
-pub const _CURRENT_PROCESS: u32 = CURRENT_PROCESS;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_guest_process_can_protect_mapped_guest_pages() {
+        let mut s = System::new(crate::Config::default());
+        s.cpu.regs[1] = s.kernel.process_id + 1;
+        dispatch(&mut s, 0x33);
+        assert_ne!(s.cpu.regs[0], 0);
+        s.cpu.regs[1] = s.kernel.process_id;
+        dispatch(&mut s, 0x33);
+        let h = s.cpu.regs[1];
+        assert_eq!(s.cpu.regs[0], 0);
+        let (result, addr) = control(&mut s, MEMOP_ALLOC, HEAP_VADDR, PAGE_SIZE * 3);
+        assert_eq!(result, 0);
+        let mid = addr + PAGE_SIZE;
+        s.memory.write_bytes(mid, &[9, 8, 7, 6]);
+        for (handle, start, size, ok) in [
+            (0, mid, PAGE_SIZE, false), (h, mid + 1, PAGE_SIZE, false),
+            (h, mid, PAGE_SIZE * 3, false), (h, mid, PAGE_SIZE, true),
+        ] {
+            s.cpu.regs[..6].copy_from_slice(&[handle, start, 0, size, MEMOP_PROTECT, 5]);
+            dispatch(&mut s, 0x70);
+            assert_eq!(s.cpu.regs[0] == 0, ok);
+        }
+        assert_eq!(s.memory.query(mid).permission, 5);
+        assert_eq!(s.memory.query(addr).permission, 3);
+        assert_eq!(s.memory.query(mid + PAGE_SIZE).permission, 3);
+        assert_eq!(s.memory.plain_read32(mid), Some(0x06070809));
+        s.cpu.regs[0] = h;
+        dispatch(&mut s, 0x23);
+        assert!(s.kernel.resolve(h).is_none());
+    }
 
     /// two clock reads in a row are as far apart as on the console, so a title spinning on it till a frame ends spins no longer
     #[test]

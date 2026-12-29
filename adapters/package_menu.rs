@@ -577,6 +577,11 @@ impl Selection {
             return Ok(Inspected::Other(path));
         }
         let mut file = fs::File::open(&path)?;
+        let converted = normalize_archive(&mut file, progress)?;
+        let normalized = converted.is_some();
+        if let Some(f) = converted {
+            file = f;
+        }
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err("Choose a local file".into());
@@ -587,9 +592,10 @@ impl Selection {
                 None => Inspected::Other(path.clone()),
             })
         };
-        if !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
+        if !normalized
+            && !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("zip"))
         {
             return other(file);
         }
@@ -603,7 +609,7 @@ impl Selection {
                 let translation = install::translation_layout(&zip);
                 drop(zip);
                 if translation {
-                    if meta.len() > 512 << 20 {
+                    if !install::permitted_size(meta.len()) {
                         return Err("Expected a mod ZIP up to 512 MiB".into());
                     }
                     let digest = mido::mods::browser::read_archive(

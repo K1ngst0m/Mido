@@ -59,8 +59,13 @@ fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> 
 /// the main thread's stack ends where the shared memory region starts, like the retail kernel does
 const STACK_TOP: u32 = SHARED_MEMORY_VADDR;
 
-pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<System, LoadError> {
-    let mut title = Title::load(path)?;
+pub fn load(path: impl AsRef<std::path::Path>, config: Config) -> Result<System, LoadError> {
+    load_title(Title::load(path)?, config)
+}
+
+/// A frontend may have already validated an exact title revision and
+/// adjusted its segment layout for a verified, expanded code image.
+pub fn load_title(mut title: Title, mut config: Config) -> Result<System, LoadError> {
     log::info!("loaded {}", title.describe());
     let updated = config.update.as_ref().is_some_and(|update| attach_update(&mut title, update));
     if let Some(root) = config.mod_data_dir.as_deref() {
