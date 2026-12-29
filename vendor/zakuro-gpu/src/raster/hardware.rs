@@ -4572,13 +4572,27 @@ impl Hardware {
         };
 
         let (width, height) = (draw.width as f32, draw.height as f32);
+        // an HD letter can be wider than the box the title draws it in
+        let cut = self.dialogue.cut(draw, &self.replaced);
         let (vertex_count, (vertex_offset, index_offset), mut shaded) = match draw.geometry {
             Geometry::Placed { vertices, indices } => {
+                let widened = cut.and_then(|cut| cut.placed(vertices));
+                let vertices = widened.as_ref().map_or(vertices, |v| v.as_slice());
                 let offsets = self.place(vertices, indices, (width, height), depth_map)?;
                 (indices.len(), offsets, None)
             }
             Geometry::Shaded(shading) => {
-                let staged = self.stage_shading(memory, shading, depth_map)?;
+                let widened = cut.and_then(|cut| match shading.inputs {
+                    Inputs::Decoded(decoded) => cut.shaded(decoded),
+                    Inputs::Raw(_) => None,
+                });
+                let staged = match &widened {
+                    Some(inputs) => {
+                        let wide = Shading { inputs: Inputs::Decoded(inputs), ..*shading };
+                        self.stage_shading(memory, &wide, depth_map)?
+                    }
+                    None => self.stage_shading(memory, shading, depth_map)?,
+                };
                 (shading.primitives.count(), (0, 0), Some(staged))
             }
         };

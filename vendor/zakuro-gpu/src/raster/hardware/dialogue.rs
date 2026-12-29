@@ -1,8 +1,9 @@
 //! Position HD dialogue sprites at their visible ink edges. The console
 //! still chooses every character, row and reveal tick. A prefix must look
 //! the same when another character appears, so never justify a whole line.
-use super::{Draw, Geometry, Inputs, Pass, Replaced};
+use super::{Draw, Geometry, Inputs, Pass, Replaced, Screen};
 use crate::pack::{DialogueSheet, Picture};
+use crate::shader::{INPUT_REGISTERS, Vec4};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -28,6 +29,37 @@ pub(super) struct Adjustment {
     pub left: f32,
     pub rise: f32,
     pub stretch: f32,
+}
+
+/// How much further right a letter's quad has to reach to show all its ink,
+/// in guest pixels and across the texture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Cut {
+    right: f32,
+    u: f32,
+}
+
+impl Cut {
+    pub(super) fn shaded(self, vertices: &[[Vec4; INPUT_REGISTERS]]) -> Option<[[Vec4; INPUT_REGISTERS]; 4]> {
+        let mut quad: [_; 4] = vertices.try_into().ok()?;
+        let edge = quad[2][0][0];
+        for v in quad.iter_mut().filter(|v| v[0][0] == edge) {
+            v[0][0] += self.right;
+            v[2][0] += self.u;
+        }
+        Some(quad)
+    }
+
+    // The upper screen lies on its side here.
+    pub(super) fn placed(self, vertices: &[Screen]) -> Option<[Screen; 4]> {
+        let mut quad: [_; 4] = vertices.try_into().ok()?;
+        let edge = quad[2].y;
+        for v in quad.iter_mut().filter(|v| v.y == edge) {
+            v.y -= self.right;
+            v.texcoords_over_w[0][0] += self.u;
+        }
+        Some(quad)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -171,6 +203,23 @@ impl Layout {
             .collect();
         align(&mut cells, &bounds);
         Some(Box::new(Metrics { sheet, cells }))
+    }
+
+    /// What a letter's quad leaves out on the right. The game cuts each to
+    /// the width of its own letter, and a few HD ones are wider.
+    pub(super) fn cut(&self, draw: &Draw, replaced: &HashMap<usize, Replaced>) -> Option<Cut> {
+        if self.sheets.is_empty() || draw.height != 400 {
+            return None;
+        }
+        let tex = draw.textures[0].as_ref()?;
+        let metrics = replaced
+            .get(&super::material_key(tex.replacement.as_ref()?))?
+            .glyphs
+            .as_deref()?;
+        if (tex.width, tex.height) != metrics.sheet.size {
+            return None;
+        }
+        Quad::read(draw)?.pen(metrics.sheet, Some(metrics))?.cut(metrics.sheet)
     }
 
     pub(super) fn shift(
@@ -335,6 +384,19 @@ struct Pen {
 }
 
 impl Pen {
+    fn cut(&self, sheet: &DialogueSheet) -> Option<Cut> {
+        if self.ink.ch == 0 || self.width == 0. || self.ink.right <= self.width {
+            return None;
+        }
+        // A quarter pixel more for the soft edge, inside the letter's cell.
+        let end = (self.ink.right + 0.25).min((sheet.pitch.0 - 1) as f32);
+        let more = end - self.width;
+        Some(Cut {
+            right: more * self.scale,
+            u: more / sheet.size.0 as f32,
+        })
+    }
+
     fn spot(&self) -> (usize, i32, i32) {
         (self.cell, self.x as i32, self.line as i32)
     }
@@ -419,7 +481,7 @@ impl Quad {
         }
         let width = (q.du * w as f32).round();
         let cell = (v / dy * (w / dx) + u / dx) as usize;
-        let mut ink = metrics
+        let ink = metrics
             .and_then(|m| m.cells.get(cell).copied().flatten())
             .unwrap_or(Ink {
                 ch: 0,
@@ -427,7 +489,6 @@ impl Quad {
                 right: width,
                 ..Ink::default()
             });
-        ink.right = ink.right.min(width);
         let scale = if width == 0. {
             1.
         } else {
@@ -528,6 +589,31 @@ mod tests {
             },
             shift: 0.,
         }
+    }
+
+    #[test]
+    fn a_letter_wider_than_its_quad_is_shown_whole() {
+        let mut q = glyph(b'Q', 50.);
+        assert_eq!(q.cut(&SHEET), None);
+        q.width = 6.;
+        q.ink.right = 6.5;
+        let cut = q.cut(&SHEET).unwrap();
+        assert_eq!((cut.right, cut.u), (0.75, 0.75 / 16.));
+        // Never into the next letter's cell.
+        q.ink.right = 7.;
+        assert_eq!(q.cut(&SHEET).unwrap().right, 1.);
+        let at = |x: f32, u: f32| {
+            let mut v = [[0f32; 4]; INPUT_REGISTERS];
+            v[0][0] = x;
+            v[2][0] = u;
+            v
+        };
+        let quad: [[Vec4; INPUT_REGISTERS]; 4] =
+            [at(50., 0.), at(50., 0.), at(56., 0.5), at(56., 0.5)];
+        let wide = cut.shaded(&quad).unwrap();
+        assert_eq!(wide.map(|v| v[0][0]), [50., 50., 56.75, 56.75]);
+        assert_eq!(wide[2][2][0], 0.5 + 0.75 / 16.);
+        assert!(cut.shaded(&quad[..3]).is_none());
     }
 
     #[test]
