@@ -170,9 +170,7 @@ impl Playback {
         }
         let target = self.target();
         let accepted = if queued < MAX_BUFFER {
-            if self.slow.is_some() {
-                stream.prepare(if speed == 1. { samples } else { &[] })?;
-            }
+            let software = self.slow.is_some();
             let output = match &mut self.slow {
                 Some(slow) if speed == 1. => slow.adapt(samples, queued, Instant::now(), target),
                 Some(slow) => {
@@ -181,7 +179,11 @@ impl Playback {
                 }
                 None => samples,
             };
-            stream.put_data_i16(output.as_flattened())?;
+            if software {
+                stream.put_software(output, samples.len(), speed == 1.)?;
+            } else {
+                stream.put_data_i16(output.as_flattened())?;
+            }
             samples.len()
         } else {
             let first = self.discarded == 0;

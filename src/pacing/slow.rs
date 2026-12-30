@@ -147,6 +147,9 @@ struct Gap {
     tail: Vec<Stereo>,
     used: usize,
     supplied: u64,
+    stretched: u64,
+    partial: u64,
+    joined: Vec<Stereo>,
     missed: u64,
 }
 // The playback queue and the outage limit have different purposes. Never
@@ -157,16 +160,46 @@ impl Gap {
     fn ready(&self) -> bool {
         !self.tail.is_empty() && self.used < END
     }
-    fn chunk<'a>(&'a self, temp: &'a mut [Stereo; 480]) -> &'a [Stereo] {
-        if self.used + self.tail.len() <= MAX_BUFFER {
-            return &self.tail;
+    fn held(&self, at: usize) -> Stereo {
+        let span = END - MAX_BUFFER;
+        let left = END.saturating_sub(at).min(span);
+        self.tail[at % self.tail.len()].map(|v| (v as i32 * left as i32 / span as i32) as i16)
+    }
+
+    // An SDL request can end in the middle of a period. Continue from that
+    // phase on the next request. Never put unused samples ahead of real PCM.
+    fn chunk<'a>(&'a self, temp: &'a mut [Stereo; 480], demand: usize) -> &'a [Stereo] {
+        let start = self.used % self.tail.len();
+        let count = demand.min(self.tail.len() - start).min(END - self.used);
+        if self.used + count <= MAX_BUFFER {
+            return &self.tail[start..start + count];
         }
-        let span = (END - MAX_BUFFER) as i32;
-        for (i, frame) in self.tail.iter().enumerate() {
-            let left = END.saturating_sub(self.used + i).min(span as usize) as i32;
-            temp[i] = frame.map(|v| (v as i32 * left / span) as i16);
+        for (i, frame) in temp[..count].iter_mut().enumerate() {
+            *frame = self.held(self.used + i);
         }
-        &temp[..self.tail.len()]
+        &temp[..count]
+    }
+
+    // A cut period or a long fade can end far from the next source sample.
+    // Join in-place in playback time without delaying the next block.
+    fn resume<'a>(&'a mut self, pcm: &'a [Stereo]) -> &'a [Stereo] {
+        if self.used == 0
+            || pcm.len() < 2
+            || self.tail.is_empty()
+            || (self.used <= MAX_BUFFER && self.used % self.tail.len() == 0)
+        {
+            return pcm;
+        }
+        let n = pcm.len().min(96) - 1;
+        self.joined.clear();
+        for (i, frame) in pcm[..=n].iter().enumerate() {
+            let held = self.held(self.used + i);
+            self.joined.push(std::array::from_fn(|c| {
+                ((held[c] as i32 * (n - i) as i32 + frame[c] as i32 * i as i32) / n as i32) as i16
+            }));
+        }
+        self.joined.extend_from_slice(&pcm[n + 1..]);
+        &self.joined
     }
 }
 #[test]
@@ -176,12 +209,52 @@ fn long_scene_transition_decays_and_a_hang_stops() {
         ..Default::default()
     };
     let mut temp = [[0; 2]; 480];
-    assert_eq!(gap.chunk(&mut temp)[0], [16384, -16384]);
+    assert_eq!(gap.chunk(&mut temp, 480)[0], [16384, -16384]);
     gap.used = (AUDIO_SAMPLE_RATE * 0.5) as usize;
-    let [l, r] = gap.chunk(&mut temp)[0];
+    let [l, r] = gap.chunk(&mut temp, 480)[0];
     assert!(gap.ready() && l > 0 && l < 4096 && r == -l);
     gap.used = END;
     assert!(!gap.ready());
+}
+#[test]
+fn partial_period_keeps_phase_and_never_delays_real_pcm() {
+    let mut gap = Gap {
+        tail: (0..411).map(|i| [i, -i]).collect(),
+        ..Default::default()
+    };
+    let mut temp = [[0; 2]; 480];
+    for demand in [1, 8, 400, 3, 706, 128] {
+        let mut left = demand;
+        while left > 0 {
+            let chunk = gap.chunk(&mut temp, left);
+            assert!(!chunk.is_empty() && chunk.len() <= left);
+            for (i, &v) in chunk.iter().enumerate() {
+                assert_eq!(v, gap.tail[(gap.used + i) % 411]);
+            }
+            left -= chunk.len();
+            gap.used += chunk.len();
+        }
+    }
+    let pcm = [[-300, 300]; 480];
+    let expected = gap.held(gap.used);
+    let out = gap.resume(&pcm);
+    assert_eq!(out.len(), pcm.len());
+    assert_eq!(out[0], expected);
+    assert_eq!(&out[95..], &pcm[95..]);
+    gap.used = END - 1;
+    assert_eq!(gap.chunk(&mut temp, 480).len(), 1);
+    gap.used = END;
+    assert_eq!(gap.resume(&pcm)[0], [0; 2]);
+}
+
+struct Locked<'a>(&'a Output);
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: only constructed after a successful stream lock.
+        unsafe {
+            sdl3::sys::audio::SDL_UnlockAudioStream(self.0.raw());
+        }
+    }
 }
 impl Output {
     pub(super) fn new(stream: sdl3::audio::AudioStreamOwner) -> Self {
@@ -190,7 +263,12 @@ impl Output {
             gap: Default::default(),
         }
     }
-    pub(super) fn prepare(&self, pcm: &[Stereo]) -> crate::Result<()> {
+    pub(super) fn put_software(
+        &self,
+        pcm: &[Stereo],
+        source: usize,
+        normal: bool,
+    ) -> crate::Result<()> {
         if self.gap.get().is_none() {
             let state = self.gap.get_or_init(Default::default);
             // SAFETY: the box stays put even when Output moves. The stream
@@ -205,21 +283,32 @@ impl Output {
                 return Err(sdl3::get_error().into());
             }
         }
+        let tail = if normal && pcm.len() >= 240 {
+            let block = &pcm[pcm.len().saturating_sub(576)..];
+            let lag = period(block, (block.len() - 96).min(480));
+            &block[block.len() - lag..]
+        } else {
+            &[]
+        };
+        // Keep publication of the new tail atomic with its PCM. SDL's
+        // get callback holds this same recursive stream lock before Gap.
+        // Only put data here, never call a device API while locked.
+        if !unsafe { sdl3::sys::audio::SDL_LockAudioStream(self.raw()) } {
+            return Err(sdl3::get_error().into());
+        }
+        let _locked = Locked(self);
         let mut state = self
             .gap
             .get()
             .unwrap()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let output = if normal { state.resume(pcm) } else { pcm };
+        self.stream.put_data_i16(output.as_flattened())?;
+        state.stretched += pcm.len().saturating_sub(source) as u64;
         state.tail.clear();
         state.used = 0;
-        if pcm.len() >= 240 {
-            // Prepare one matching period off the audio thread. Only the
-            // missing part of a callback is submitted, rounded to a period.
-            let block = &pcm[pcm.len().saturating_sub(576)..];
-            let lag = period(block, (block.len() - 96).min(480));
-            state.tail.extend_from_slice(&block[block.len() - lag..]);
-        }
+        state.tail.extend_from_slice(tail);
         Ok(())
     }
     pub(super) fn covered(&self) -> bool {
@@ -233,9 +322,15 @@ impl Drop for Output {
         if let Some(state) = self.gap.get() {
             let _ = self.stream.pause();
             if let Ok(s) = state.lock() {
+                crate::support::diagnostics::facts(&[
+                    ("audio_bridge_frames", s.supplied),
+                    ("audio_stretch_frames", s.stretched),
+                    ("audio_partial_periods", s.partial),
+                    ("audio_short_callbacks", s.missed),
+                ]);
                 eprintln!(
-                    "software_audio bridge_frames={} short_callbacks={}",
-                    s.supplied, s.missed
+                    "software_audio bridge_frames={} short_callbacks={} stretch_frames={} partial_periods={}",
+                    s.supplied, s.missed, s.stretched, s.partial
                 );
             }
         }
@@ -257,20 +352,24 @@ unsafe extern "C" fn bridge(
     if s.tail.is_empty() {
         return;
     }
-    let mut need = missing as usize;
+    let mut need = (missing as usize).div_ceil(std::mem::size_of::<Stereo>());
     // Never loop indefinitely across a pause or a hung game.
     let mut temp = [[0; 2]; 480];
     while need > 0 && s.ready() {
-        let pcm = s.chunk(&mut temp);
+        let pcm = s.chunk(&mut temp, need);
+        let count = pcm.len();
         let bytes = std::mem::size_of_val(pcm);
         if !unsafe {
             sdl3::sys::audio::SDL_PutAudioStreamData(stream, pcm.as_ptr().cast(), bytes as i32)
         } {
             break;
         }
-        s.used += s.tail.len();
-        s.supplied += s.tail.len() as u64;
-        need = need.saturating_sub(bytes);
+        s.used += count;
+        s.supplied += count as u64;
+        need -= count;
+        if need == 0 && s.used % s.tail.len() != 0 {
+            s.partial += 1;
+        }
     }
     if need > 0 {
         s.missed += 1;

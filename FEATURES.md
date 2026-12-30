@@ -248,6 +248,8 @@ These shared entry points serve the pinned ports. Validate each caller independe
 
 [Playback](src/pacing.rs) enables [waveform overlap](src/pacing/slow.rs) only for a software guest renderer running below real time at normal speed. All three adapters report the actual backend after boot. Check a slow section and the return to ordinary playback with an isolated output device. The software path targets two callbacks within 40 to 64 ms. Measure the sink and the source separately. The guest audio trace is recorded before this correction.
 
+For Dagda, Masakado and Demonica, software playback now submits only the source frames requested by SDL. A partial waveform resumes at its current phase and blends back into real audio within the following block. Check a short demand, a demand spanning multiple periods, a long fade and a return to live playback. Inspect the session counters for bridge frames and stretching separately from discarded frames. Compare game progress, source PCM and elapsed time against the same walk on Vulkan. The sink monitor cannot establish physical speaker latency.
+
 ### Code options and movie mirrors
 
 [Managed profiles](adapters/framework.rs) check staged code images against the game adapter before activation. Masakado also calls Selection::verify_effects before committing a new visual setting. Dagda has no extra restrictions. Check both UDE archive formats, the stock image and an unknown patch.
