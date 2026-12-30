@@ -1912,10 +1912,25 @@ impl Wrap {
     }
 }
 
+// Inline the common case without converting the integer texel position
+// through libm. Negative coordinates still need floor for wrapping.
+#[inline]
+fn texture_floor(x: f32) -> i32 {
+    if x >= 0.0 { x as i32 } else { x.floor() as i32 }
+}
+
+#[inline]
+fn rgba_f32(texel: [u8; 4]) -> wide::f32x4 {
+    wide::i32x4::new(texel.map(i32::from)).round_float() / wide::f32x4::splat(255.0)
+}
+
 impl BoundTexture {
     /// a texel of one of the sizes, 0 the biggest
     fn texel(&self, level: u32, x: i32, y: i32) -> [f32; 4] {
         let (width, height) = (self.width >> level, self.height >> level);
+        if level == 0 && (x as u32) < width && (y as u32) < height {
+            return rgba_f32(self.texels[(y as u32 * width + x as u32) as usize]).to_array();
+        }
         let outside = |wrap: Wrap, coordinate: i32, size: u32| {
             wrap == Wrap::ClampToBorder && !(0..size as i32).contains(&coordinate)
         };
@@ -1961,35 +1976,33 @@ impl BoundTexture {
         let fy = (1.0 - v) * (self.height >> level) as f32;
 
         if !linear {
-            return self.texel(level, fx.floor() as i32, fy.floor() as i32);
+            return self.texel(level, texture_floor(fx), texture_floor(fy));
         }
 
         // texel centers sit at half integer positions
         let fx = fx - 0.5;
         let fy = fy - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = fx - x0;
-        let ty = fy - y0;
-        let (x0, y0) = (x0 as i32, y0 as i32);
-
-        // In the interior, share addressing for all four samples. Leave
-        // seams, borders and mip offsets to the regular sampler.
-        let [a, b, c, d] = if level == 0 && (x0 as u32) < self.width - 1 && (y0 as u32) < self.height - 1 {
+        let (x0, y0) = (texture_floor(fx), texture_floor(fy));
+        let fraction = |x: f32, i: i32| {
+            let integral = if i == i32::MIN || i == i32::MAX { x.floor() } else { i as f32 };
+            wide::f32x4::splat(x - integral)
+        };
+        let (tx, ty) = (fraction(fx, x0), fraction(fy, y0));
+        let (a, b, c, d) = if level == 0 && (x0 as u32) < self.width - 1 && (y0 as u32) < self.height - 1 {
             let start = (y0 as u32 * self.width + x0 as u32) as usize;
             let next = start + self.width as usize;
-            [start, start + 1, next, next + 1].map(|i| self.texels[i].map(|c| c as f32 / 255.0))
+            let load = |index: usize| rgba_f32(self.texels[index]);
+            (load(start), load(start + 1), load(next), load(next + 1))
         } else {
-            [
-                self.texel(level, x0, y0), self.texel(level, x0 + 1, y0),
-                self.texel(level, x0, y0 + 1), self.texel(level, x0 + 1, y0 + 1),
-            ]
+            let at = |x, y| wide::f32x4::new(self.texel(level, x, y));
+            (
+                at(x0, y0), at(x0.saturating_add(1), y0),
+                at(x0, y0.saturating_add(1)), at(x0.saturating_add(1), y0.saturating_add(1)),
+            )
         };
-        std::array::from_fn(|i| {
-            let top = a[i] + (b[i] - a[i]) * tx;
-            let bottom = c[i] + (d[i] - c[i]) * tx;
-            top + (bottom - top) * ty
-        })
+        let top = a + (b - a) * tx;
+        let bottom = c + (d - c) * tx;
+        (top + (bottom - top) * ty).to_array()
     }
 }
 
@@ -2488,6 +2501,7 @@ struct DrawState<'a> {
     depth_map: DepthMap,
     depth_stencil: Option<DepthStencil>,
     tex_env: &'a crate::tev::TexEnv,
+    masked: Option<crate::tev::MaskedLayer>,
     alpha_test: Option<AlphaTest>,
     blend: Option<crate::blend::Blend>,
     logic_op: Option<crate::blend::LogicOp>,
@@ -2586,13 +2600,16 @@ fn fill_triangle(
     let any_texture = state.textures.iter().any(Option::is_some) || state.proctex.is_some();
     let mut pixel = [0u8; 4];
     let simple = state.tex_env.simple();
-    let over = !partial_write && state.blend.as_ref().is_some_and(crate::blend::Blend::source_over);
+    use crate::blend::SimpleBlend;
+    let blend = state.blend.as_ref().filter(|_| !partial_write).and_then(crate::blend::Blend::simple);
+    let over = blend == Some(SimpleBlend::Over);
+    let additive = blend == Some(SimpleBlend::Add);
 
     // Flat 2D layers are frequent and often cover both screens. Keep
     // perspective, edge coverage and the order of floating point operations.
     // A projected, mipmapped or depth-tested sprite takes the general path.
     let sprite = simple.filter(|_| {
-        over && writes_color && state.logic_op.is_none() && state.depth_stencil.is_none()
+        (over || additive) && writes_color && state.logic_op.is_none() && state.depth_stencil.is_none()
             && target.format == ColorFormat::Rgb565 && state.fog.is_none()
             && !state.texture0_projected && state.textures[0].as_ref().is_none_or(|t| t.levels == 1)
     });
@@ -2664,16 +2681,14 @@ fn fill_triangle(
                 stats.written += 1;
                 if rgba[3] != 0 {
                     let dest = color_surface.as_deref_mut().unwrap().at(index);
-                    let out = if rgba[3] == 255 {
+                    let out = if over && rgba[3] == 255 {
                         rgba
                     } else {
                         let old = ColorFormat::Rgb565.decode(dest);
                         let alpha = rgba[3] as f32 / 255.0;
-                        std::array::from_fn(|i| {
-                            let src = rgba[i] as f32 / 255.0 * alpha;
-                            let dst = old[i] as f32 / 255.0 * (1.0 - alpha);
-                            ((src + dst).clamp(0.0, 1.0) * 255.0) as u8
-                        })
+                        let factor = if additive { 1.0 } else { 1.0 - alpha };
+                        let mixed = rgba_f32(rgba) * alpha + rgba_f32(old) * factor;
+                        (mixed * 255.0).to_array().map(|v| v as u8)
                     };
                     ColorFormat::Rgb565.encode(out, dest);
                 }
@@ -2737,9 +2752,10 @@ fn fill_triangle(
                 let view = std::array::from_fn(|i| interpolate([a.view_over_w[i], b.view_over_w[i], c.view_over_w[i]]));
                 lighting.shade(state.tables, quaternion, view, &samples)
             });
-            let combined = match simple {
-                Some(op) => op.shade(color, samples[0]),
-                None => state.tex_env.apply(color, samples, fragment),
+            let combined = match (simple, state.masked) {
+                (Some(op), _) => op.shade(color, samples[0]),
+                (_, Some(layer)) => layer.shade(color, samples),
+                _ => state.tex_env.apply(color, samples, fragment),
             };
             let mut rgba = combined.map(|c| (c * 255.0) as u8);
 
@@ -2780,12 +2796,13 @@ fn fill_triangle(
             let Some(surface) = color_surface.as_deref_mut() else { continue };
 
             // combine w/ what's already in the buffer like the output merger is set up to, and keep the channels the draw may not change
-            if over && rgba[3] == 0 {
+            if (over || additive) && rgba[3] == 0 {
                 // Depth and stencil have already been committed above.
                 stats.written += 1;
                 continue;
             }
-            if (state.blend.is_some() && !(over && rgba[3] == 255)) || state.logic_op.is_some() || partial_write {
+            let overwrite = blend == Some(SimpleBlend::Copy) || (over && rgba[3] == 255);
+            if (state.blend.is_some() && !overwrite) || state.logic_op.is_some() || partial_write {
                 pixel[..bpp].copy_from_slice(surface.at(index));
                 let existing = target.format.decode(&pixel[..bpp]);
                 if let Some(blend) = &state.blend {
@@ -2865,12 +2882,26 @@ fn fill(
         })
         .filter(|piece| !piece.2.is_empty())
         .collect();
+    // Meshes can have thousands of small faces. Reject rows using a compact
+    // vertical range before loading three complete vertices into the rasterizer.
+    let spans: Vec<_> = if triangles.len() >= 32 {
+        triangles.iter().map(|[a, b, c]| {
+            let first = a.y.min(b.y).min(c.y).floor() as i32;
+            let end = a.y.max(b.y).max(c.y).ceil() as i32;
+            first..end
+        }).collect()
+    } else {
+        Vec::new()
+    };
     let total = pieces
         .into_par_iter()
         .map(|(mut color_band, mut depth_band, band_rows)| {
             let mut stats = FillStats::default();
-            for &triangle in triangles {
-                fill_triangle(color_band.as_mut(), depth_band.as_mut(), band_rows.clone(), triangle, state, &mut stats);
+            for (i, triangle) in triangles.iter().enumerate() {
+                if !spans.is_empty() && (spans[i].end <= band_rows.start || spans[i].start >= band_rows.end) {
+                    continue;
+                }
+                fill_triangle(color_band.as_mut(), depth_band.as_mut(), band_rows.clone(), *triangle, state, &mut stats);
             }
             stats
         })
@@ -3315,6 +3346,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
         depth_map: DepthMap::read(registers),
         depth_stencil: DepthStencil::read(registers, memory),
         tex_env,
+        masked: tex_env.masked_layer(),
         alpha_test: AlphaTest::read(registers),
         blend: crate::blend::Blend::read(registers),
         logic_op: crate::blend::LogicOp::read(registers),
@@ -3765,14 +3797,17 @@ mod tests {
         let mut regs = target_registers();
         regs[REG_COLOR_BUFFER_FORMAT] = 3 << 16;
         regs[REG_COLOR_OPERATION] = 1 << 8;
-        regs[REG_BLEND_FUNC] = 0x7676_0000;
+
         for base in [0x0c8, 0x0d0, 0x0d8, 0x0f0, 0x0f8] {
             regs[base] = 0x000f_000f;
         }
         let mut memory = ConsoleMemory::default();
         let random: Vec<_> = (0..256).map(|i| (i * 73 + 49) as u8).collect();
         memory.write(0x10000, &random);
-        for textured in [false, true] {
+        for (textured, blend) in [false, true].into_iter().flat_map(|textured| {
+            [0x7676_0000, 0x1616_0000, 0x0101_0000].into_iter().map(move |blend| (textured, blend))
+        }) {
+            regs[REG_BLEND_FUNC] = blend;
             regs[REG_TEXTURE_CONFIG] = textured as u32;
             regs[REG_TEXTURE0_DIMENSIONS] = 8 | (8 << 16);
             regs[REG_TEXTURE0_ADDRESS] = 0x10000 >> 3;
@@ -3798,9 +3833,37 @@ mod tests {
                 };
                 let actual = draw(false);
                 assert_eq!(actual, draw(true));
-                if alpha == 0.0 {
+                if alpha == 0.0 && blend != 0x0101_0000 {
                     assert_eq!(actual, &random[..128]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn software_texture_address_and_conversion_match_scalar_sampling() {
+        for i in 0..256_u32 {
+            let texel = [i as u8, (i*17) as u8, 255 - i as u8, 128];
+            assert_eq!(rgba_f32(texel).to_array(), texel.map(|v| v as f32 / 255.0));
+        }
+        for x in [-16384.25_f32, -1.75, -0.1, -0.0, 0.0, 0.375, 0.9999, 1.0, 1024.9, f32::MAX, f32::NAN] {
+            assert_eq!(texture_floor(x), x.floor() as i32);
+        }
+        let mut tex = empty_texture();
+        tex.width = 8;
+        tex.height = 8;
+        tex.levels = 2;
+        tex.texels = (0..80).map(|v| [v, 255 - v, 2*v, 1]).collect::<Vec<_>>().into();
+        for level in 0..=1 {
+            let size = 8 >> level;
+            for i in -32..=128 {
+                let u = i as f32 / 100.;
+                let v = (123 - i) as f32 / 100.;
+                let x = (u * size as f32).floor() as i32;
+                let y = ((1. - v) * size as f32).floor() as i32;
+                let idx = if level == 0 { 0 } else { 64 } + y.rem_euclid(size)*size + x.rem_euclid(size);
+                let expected = tex.texels[idx as usize].map(|c| c as f32 / 255.0);
+                assert_eq!(tex.sample_level(level, u, v, false), expected);
             }
         }
     }

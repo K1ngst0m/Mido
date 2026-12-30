@@ -152,12 +152,24 @@ pub struct Blend {
     constant: [f32; 4],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SimpleBlend { Over, Add, Copy }
+
 impl Blend {
-    /// At full opacity this overwrites the pixel. At zero it preserves it.
-    pub(crate) fn source_over(&self) -> bool {
-        self.color_equation == Equation::Add && self.alpha_equation == Equation::Add
-            && self.color_source == Factor::SourceAlpha && self.alpha_source == Factor::SourceAlpha
-            && self.color_dest == Factor::OneMinusSourceAlpha && self.alpha_dest == Factor::OneMinusSourceAlpha
+    /// Common full-mask draws. Select once, so opaque 3D layers need no
+    /// destination read and additive sprites still keep the destination.
+    pub(crate) fn simple(&self) -> Option<SimpleBlend> {
+        if self.color_equation != Equation::Add || self.alpha_equation != Equation::Add
+            || self.color_source != self.alpha_source || self.color_dest != self.alpha_dest
+        {
+            return None;
+        }
+        match (self.color_source, self.color_dest) {
+            (Factor::SourceAlpha, Factor::OneMinusSourceAlpha) => Some(SimpleBlend::Over),
+            (Factor::SourceAlpha, Factor::One) => Some(SimpleBlend::Add),
+            (Factor::One, Factor::Zero) => Some(SimpleBlend::Copy),
+            _ => None,
+        }
     }
 
     /// reads the blend config, or None when the output merger's in logic op mode instead of blending
@@ -286,6 +298,17 @@ mod tests {
         registers[REG_COLOR_OPERATION] = 0x100;
         registers[REG_BLEND_FUNC] = blend_func;
         registers
+    }
+
+    #[test]
+    fn a_different_alpha_equation_or_factor_never_takes_the_colour_shortcut() {
+        for (bits, kind) in [(0x0101_0000, SimpleBlend::Copy), (0x1616_0000, SimpleBlend::Add), (0x7676_0000, SimpleBlend::Over)] {
+            let read = |v| Blend::read(&registers(v)).unwrap().simple();
+            assert_eq!(read(bits), Some(kind));
+            for bit in [0, 8, 16, 20, 24, 28] {
+                assert_eq!(read(bits ^ (1 << bit)), None);
+            }
+        }
     }
 
     #[test]
