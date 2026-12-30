@@ -253,3 +253,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [Managed profiles](adapters/framework.rs) check staged code images against the game adapter before activation. Masakado also calls Selection::verify_effects before committing a new visual setting. Dagda has no extra restrictions. Check both UDE archive formats, the stock image and an unknown patch.
 
 [Installation](adapters/install.rs) accepts a verified movie generation for a mirrored language package. Dagda supports a reinstall over its older Russian text-only generation. Compare Auto and explicit movie selection, reinstallation and the original English profile. Masakado keeps its existing translation layout. Demonica does not opt in.
+
+Failed SDL streaming uploads can replace a texture in the same frame via [upload_rgba](src/presenter.rs), used by Demonica. An unavailable SDL texture during unattended startup also triggers the display retry policy. Windows Upload requests D3D11 independently of guest Vulkan unless the user overrides the SDL driver. Validate the actual renderer and first interaction on the affected Intel hardware. Do not retry an interactive game session.
+
+The Vulkan backend now limits high internal scales using the texture budget and image dimension limit. Masakado offers 5× through 9× in addition to its existing settings. Check actual GPU scale separately from window output. During investigation of replacement fonts, RUST_LOG=mido::glyph=trace reports the matched HD sheet at a dialogue draw, independently of preload messages.
