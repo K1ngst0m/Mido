@@ -120,7 +120,41 @@ impl Stage {
     }
 }
 
+/// Common single-stage draws. Decide once per triangle, outside the pixel loop.
+#[derive(Clone, Copy)]
+pub(crate) enum Simple {
+    Primary,
+    Tint([f32; 4]),
+}
+
+impl Simple {
+    #[inline]
+    pub(crate) fn shade(self, color: [f32; 4], texture: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Primary => color.map(|v| v.clamp(0.0, 1.0)),
+            Self::Tint(add) => std::array::from_fn(|i| (texture[i] * color[i] + add[i]).min(1.0).max(0.0)),
+        }
+    }
+}
+
 impl TexEnv {
+    pub(crate) fn simple(&self) -> Option<Simple> {
+        let s = &self.stages[0];
+        if !self.passthrough[1..].iter().all(|&pass| pass)
+            || s.color_scale != 1.0 || s.alpha_scale != 1.0 || s.color_op != s.alpha_op {
+            return None;
+        }
+        let plain = |i: usize, src| s.color_sources[i] == src && s.alpha_sources[i] == src
+            && s.color_operands[i] == 0 && s.alpha_operands[i] == 0;
+        match s.color_op {
+            Operation::Replace if plain(0, Source::PrimaryColor) => Some(Simple::Primary),
+            Operation::MultiplyAdd if plain(0, Source::Texture(0)) && plain(1, Source::PrimaryColor)
+                && plain(2, Source::Constant) => Some(Simple::Tint(s.constant)),
+            _ => None,
+        }
+    }
+
+
     pub fn read(registers: &[u32]) -> TexEnv {
         TexEnv::decode(&TexEnv::registers_read(registers))
     }
@@ -569,5 +603,30 @@ mod tests {
         let out = TexEnv::read(&registers).apply([0.0; 4], [[0.0; 4]; 4], None);
         assert_eq!(&out[..3], &[1.0, 0.0, 0.0]);
         assert_eq!(out[3], 1.0, "alpha must still be the buffer color's");
+    }
+}
+
+#[test]
+fn single_stage_shortcuts_match_general_combiner() {
+    let mut regs = vec![0u32; 0x300];
+    for base in STAGE_REGISTERS { regs[base] = 0x000F_000F; }
+    let b = STAGE_REGISTERS[0];
+    for (src, op) in [(0x0ee00ee0, 0), (0x0e030e03, 0x00080008)] {
+        regs[b] = src;
+        regs[b + 2] = op;
+        regs[b + 3] = 0x4500ff12;
+        let env = TexEnv::read(&regs);
+        let simple = env.simple().unwrap();
+        for i in 0..256 {
+            let x = i as f32 / 255.0;
+            let c = [x, 0.5, 0.0, 1.0 - x];
+            let t = [x, 0.25, 1.0 - x, 0.91];
+            assert_eq!(simple.shade(c, t), env.apply(c, [t; 4], None));
+        }
+        for (word, bit) in [(b, 1), (b, 65536), (b + 1, 1), (b + 1, 4096), (b + 4, 1), (STAGE_REGISTERS[5], 15)] {
+            regs[word] ^= bit;
+            assert!(TexEnv::read(&regs).simple().is_none());
+            regs[word] ^= bit;
+        }
     }
 }

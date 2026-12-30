@@ -153,6 +153,13 @@ pub struct Blend {
 }
 
 impl Blend {
+    /// At full opacity this overwrites the pixel. At zero it preserves it.
+    pub(crate) fn source_over(&self) -> bool {
+        self.color_equation == Equation::Add && self.alpha_equation == Equation::Add
+            && self.color_source == Factor::SourceAlpha && self.alpha_source == Factor::SourceAlpha
+            && self.color_dest == Factor::OneMinusSourceAlpha && self.alpha_dest == Factor::OneMinusSourceAlpha
+    }
+
     /// reads the blend config, or None when the output merger's in logic op mode instead of blending
     pub fn read(registers: &[u32]) -> Option<Blend> {
         // bit 8 of the color operation register picks blending over the logic op
