@@ -431,11 +431,10 @@ fn run_inner<T>(
             Renderer::Upload if lost => Renderer::Software,
             // A shared open can have fallen back to a regular SDL canvas.
             // In that case there is no shared device left to detach.
-            Renderer::Shared
-                if software && !start.shared && fault == Some("SDL texture unavailable") =>
-            {
-                Renderer::Software
-            }
+            // After a failed shared open, the requested mode still says
+            // Shared but the guest is using its own Vulkan device. A lost
+            // device here needs the same recovery as explicit Upload.
+            Renderer::Shared if !start.shared && start.frame > 0 && lost => Renderer::Software,
             _ => return Err(err),
         };
         log::warn!(
@@ -541,7 +540,16 @@ fn only_retry_recognized_failures_during_unattended_shared_startup() {
         ),
         (601, true, false, "VK_ERROR_DEVICE_LOST", vec![Shared]),
         (2, true, true, "VK_ERROR_DEVICE_LOST", vec![Shared]),
-        (2, false, false, "VK_ERROR_DEVICE_LOST", vec![Shared]),
+        (0, false, false, "VK_ERROR_DEVICE_LOST", vec![Shared]),
+        (
+            2,
+            false,
+            false,
+            "VK_ERROR_DEVICE_LOST",
+            vec![Shared, Software],
+        ),
+        (2, false, true, "VK_ERROR_DEVICE_LOST", vec![Shared]),
+        (601, false, false, "VK_ERROR_DEVICE_LOST", vec![Shared]),
         (2, true, false, "VK_ERROR_OUT_OF_HOST_MEMORY", vec![Shared]),
         (
             120,
@@ -617,25 +625,61 @@ pub fn upload_rgba<'a>(
     (w, h): (u32, u32),
     rgba: &[u8],
 ) -> crate::Result<()> {
-    if layer.as_ref().is_some_and(|texture| {
-        let q = texture.query();
-        (q.width, q.height) == (w, h)
-    }) {
-        if let Some(texture) = layer.as_mut() {
-            match texture.update(None, rgba, w as usize * 4) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if crate::support::display_failure(&e.to_string())
-                        == Some("SDL texture unavailable") =>
-                {
-                    crate::support::stage("retry SDL streaming texture");
+    let mut upload = |replace: bool| -> crate::Result<()> {
+        if !replace {
+            if let Some(texture) = layer.as_mut() {
+                let q = texture.query();
+                if (q.width, q.height) == (w, h) {
+                    texture.update(None, rgba, w as usize * 4)?;
+                    return Ok(());
                 }
-                Err(e) => return Err(e.into()),
             }
         }
+        let mut next = creator.create_texture_streaming(sdl3::pixels::PixelFormat::RGBA32, w, h)?;
+        next.update(None, rgba, w as usize * 4)?;
+        *layer = Some(next);
+        Ok(())
+    };
+    retry_streaming(&mut upload)
+}
+
+// The very first update can lose the texture, including after a resize.
+// Keep the original slot until its replacement has accepted the full frame.
+fn retry_streaming(mut upload: impl FnMut(bool) -> crate::Result<()>) -> crate::Result<()> {
+    match upload(false) {
+        Err(e)
+            if crate::support::display_failure(&e.to_string())
+                == Some("SDL texture unavailable") =>
+        {
+            crate::support::stage("retry SDL streaming texture");
+            upload(true)
+        }
+        result => result,
     }
-    let mut next = creator.create_texture_streaming(sdl3::pixels::PixelFormat::RGBA32, w, h)?;
-    next.update(None, rgba, w as usize * 4)?;
-    *layer = Some(next);
-    Ok(())
+}
+
+#[test]
+fn retry_one_unavailable_texture_but_never_loop_on_a_lost_device() {
+    for (failure, expected) in [
+        ("SDL error: Texture is not currently available", 2),
+        ("VK_ERROR_DEVICE_LOST", 1),
+        ("Incorrect pitch", 1),
+    ] {
+        let mut calls = Vec::new();
+        let error = retry_streaming(|replace| {
+            calls.push(replace);
+            Err(failure.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), failure);
+        assert_eq!(calls, [false, true][..expected]);
+    }
+    retry_streaming(|replace| {
+        if replace {
+            Ok(())
+        } else {
+            Err("Texture is not currently available".into())
+        }
+    })
+    .unwrap();
 }
