@@ -459,7 +459,11 @@ impl Active {
             fs::create_dir_all(dir)?;
             fs::write(dir.join("code.bin"), &bytes)?;
             digest.update(&bytes);
-            println!("patched_code_sha256={:x}", Sha256::digest(&bytes));
+            let applied = format!("{:x}", Sha256::digest(&bytes));
+            if trial.is_some() {
+                check_code_options(options, &applied)?;
+            }
+            println!("patched_code_sha256={applied}");
         }
         if let Some(patch) = patch {
             let base = original_code.as_ref().unwrap();
@@ -470,7 +474,11 @@ impl Active {
             let dir = files.parent().unwrap();
             fs::create_dir_all(dir)?;
             fs::write(dir.join("code.ips"), patch)?;
-            println!("patched_code_sha256={:x}", Sha256::digest(&changed));
+            let applied = format!("{:x}", Sha256::digest(&changed));
+            if trial.is_some() {
+                check_code_options(options, &applied)?;
+            }
+            println!("patched_code_sha256={applied}");
         }
         if !members.is_empty() {
             if !ARCHIVE {
