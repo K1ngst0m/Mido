@@ -247,3 +247,9 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [Startup](src/presenter.rs) can try a separate GPU device on the next interactive launch after an interrupted shared startup, then software if the independent device also fails. The IV opening after name confirmation signals a second vulnerable interval. A normal exit clears the recovery path. Explicit `MIDO_RENDERER=shared`, `upload` or `software` selects the starting mode for diagnosis. Preserve the original report and compare the effective guest renderer.
 
 [Playback](src/pacing.rs) enables [waveform overlap](src/pacing/slow.rs) only for a software guest renderer running below real time at normal speed. All three adapters report the actual backend after boot. Check a slow section and the return to ordinary playback with an isolated output device. The software path targets two callbacks within 40 to 64 ms. Measure the sink and the source separately. The guest audio trace is recorded before this correction.
+
+### Code options and movie mirrors
+
+[Managed profiles](adapters/framework.rs) check staged code images against the game adapter before activation. Masakado also calls Selection::verify_effects before committing a new visual setting. Dagda has no extra restrictions. Check both UDE archive formats, the stock image and an unknown patch.
+
+[Installation](adapters/install.rs) accepts a verified movie generation for a mirrored language package. Dagda supports a reinstall over its older Russian text-only generation. Compare Auto and explicit movie selection, reinstallation and the original English profile. Masakado keeps its existing translation layout. Demonica does not opt in.

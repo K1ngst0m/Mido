@@ -248,7 +248,9 @@ impl Active {
                 .packages
                 .iter()
                 .find(|p| p.id == *id)
-                .and_then(|p| install::translation(&p.directory));
+                .and_then(|p| install::installed_translation(&p.directory));
+            let expected_tree = translation.map(|(_, tree)| tree);
+            let translation = translation.map(|(t, _)| t);
             if translation.is_some_and(|t| manifest != t.manifest().as_bytes()) {
                 return Err(format!("Reinstall {id}: translation metadata changed").into());
             }
@@ -296,7 +298,6 @@ impl Active {
                     if translated.contains(&name) {
                         return Err(format!("Translation conflict at {target}").into());
                     }
-                    claim(&mut owners, format!("romfs/{name}"), &m)?;
                     let bytes = local(&dir, &source)?;
                     language_files += 1;
                     language_size += bytes.len() as u64;
@@ -314,11 +315,17 @@ impl Active {
                     } else {
                         language::validate(&target, original(&title, &target)?, &bytes)?;
                     }
+                    // Validate all files even when explicit movie preferences
+                    // leave the original movies or a donor in control.
+                    if name.ends_with(".moflex") && options.prefs.movie_policy != "auto" {
+                        continue;
+                    }
+                    claim(&mut owners, format!("romfs/{name}"), &m)?;
                     result.modified |= name.ends_with(".tbb") || name.ends_with(".tbl");
                     content.insert(target, bytes);
                 }
-                if let Some(t) = translation {
-                    if format!("{:x}", tree.finalize()) != t.resources {
+                if let Some(expected) = expected_tree {
+                    if format!("{:x}", tree.finalize()) != expected {
                         return Err(format!("Reinstall {id}: translation resources changed").into());
                     }
                 }
