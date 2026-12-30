@@ -253,7 +253,11 @@ impl Layout {
                 None if self.last.is_some() => self.sheets.iter().find(|s| s.size == size)?,
                 _ => return None,
             };
-            Quad::read(draw)?.pen(sheet, metrics)
+            let pen = Quad::read(draw)?.pen(sheet, metrics)?;
+            if metrics.is_some() && pen.width > 0. {
+                log::trace!(target: "mido::glyph", "dialogue HD draw sheet={:016X} line={:.1} width={:.2}", sheet.hash, pen.line, pen.width);
+            }
+            Some(pen)
         })();
         let shift = match next {
             Some(p) if p.width == 0. => Adjustment::default(), // a zero-width space draw may be culled entirely
