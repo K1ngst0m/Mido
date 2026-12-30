@@ -10,6 +10,7 @@ type Stereo = [i16; 2];
 pub(super) struct Slow {
     last: Option<Instant>,
     gaps: [usize; 6],
+    guard: usize,
     index: usize,
     scratch: Vec<Stereo>,
 }
@@ -17,8 +18,26 @@ pub(super) struct Slow {
 impl Slow {
     pub(super) fn reset(&mut self) {
         self.last = None;
+        self.guard = 0;
         self.gaps.fill(0);
         self.index = 0;
+    }
+    // Keep a shorter queue during normal operation. Each actual gap buys
+    // half a tick of margin, decaying over roughly two seconds of clean PCM.
+    // Count source time, never the extra samples produced by this adapter.
+    pub(super) fn observe(&mut self, filled: usize, source: usize) {
+        let half_tick = (AUDIO_SAMPLE_RATE * 0.008) as usize;
+        self.guard = if filled > 0 {
+            (self.guard + half_tick).min(2 * half_tick)
+        } else {
+            self.guard.saturating_sub(source.div_ceil(128))
+        };
+    }
+    pub(super) fn target(&self, callback: usize) -> usize {
+        let base = callback
+            .saturating_add((AUDIO_SAMPLE_RATE * 0.008) as usize)
+            .max((AUDIO_SAMPLE_RATE * 0.025) as usize);
+        base.saturating_add(self.guard).min(super::PREBUFFER)
     }
     pub(super) fn adapt<'a>(
         &'a mut self,
@@ -268,7 +287,7 @@ impl Output {
         pcm: &[Stereo],
         source: usize,
         normal: bool,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<usize> {
         if self.gap.get().is_none() {
             let state = self.gap.get_or_init(Default::default);
             // SAFETY: the box stays put even when Output moves. The stream
@@ -307,9 +326,9 @@ impl Output {
         self.stream.put_data_i16(output.as_flattened())?;
         state.stretched += pcm.len().saturating_sub(source) as u64;
         state.tail.clear();
-        state.used = 0;
+        let filled = std::mem::take(&mut state.used);
         state.tail.extend_from_slice(tail);
-        Ok(())
+        Ok(filled)
     }
     pub(super) fn covered(&self) -> bool {
         self.gap
@@ -374,4 +393,26 @@ unsafe extern "C" fn bridge(
     if need > 0 {
         s.missed += 1;
     }
+}
+
+#[test]
+fn reserve_tracks_real_fills_and_clears_on_reset() {
+    let mut slow = Slow::default();
+    let base = slow.target(570);
+    slow.observe(1, 480);
+    let one = slow.target(570);
+    assert!(one > base);
+    slow.observe(500, 480);
+    let two = slow.target(570);
+    assert!(two > one);
+    slow.observe(500, 480);
+    assert_eq!(slow.target(570), two);
+    assert_eq!(slow.target(usize::MAX), PREBUFFER);
+    for _ in 0..140 {
+        slow.observe(0, 480);
+    }
+    assert_eq!(slow.target(570), base);
+    slow.observe(1, 480);
+    slow.reset();
+    assert_eq!(slow.target(570), base);
 }
