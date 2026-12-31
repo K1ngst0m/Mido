@@ -167,6 +167,10 @@ impl Selection {
     pub(super) fn filter(&self, plan: &mut Profile) {
         plan.packages.retain(|p| !self.staged.disabled.contains(p));
     }
+    #[allow(dead_code)] // Used by games with independent host effect controls.
+    pub fn verify_effects(&self, options: &Options) -> Result<()> {
+        Active::verify_plan(options, &self.catalog, Some(self))
+    }
     /// Keep the previous generation until the host saves any pending settings.
     pub fn apply(&self, options: &Options) -> Result<Batch> {
         let source = options.data.join("profile.toml");

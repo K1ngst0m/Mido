@@ -120,7 +120,91 @@ impl Stage {
     }
 }
 
+/// Common single-stage draws. Decide once per triangle, outside the pixel loop.
+#[derive(Clone, Copy)]
+pub(crate) enum Simple {
+    Primary,
+    Tint([f32; 4]),
+}
+
+impl Simple {
+    #[inline]
+    pub(crate) fn shade(self, color: [f32; 4], texture: [f32; 4]) -> [f32; 4] {
+        match self {
+            Self::Primary => color.map(|v| v.clamp(0.0, 1.0)),
+            Self::Tint(add) => std::array::from_fn(|i| (texture[i] * color[i] + add[i]).min(1.0).max(0.0)),
+        }
+    }
+}
+
+/// A diffuse texture modulated by a light map, then mixed with
+/// a constant through an inverted mask. The alpha comes from stage zero.
+#[derive(Clone, Copy)]
+pub(crate) struct MaskedLayer {
+    strength: f32,
+    tint: [f32; 4],
+    light_scale: f32,
+}
+
+impl MaskedLayer {
+    #[inline]
+    pub(crate) fn shade(self, primary: [f32; 4], [mask, diffuse, light, _]: [[f32; 4]; 4]) -> [f32; 4] {
+        let mut result = std::array::from_fn(|i| (primary[i] * diffuse[i]).clamp(0.0, 1.0));
+        for i in 0..3 {
+            let lit = (result[i] * light[i] * self.light_scale).clamp(0.0, 1.0);
+            let mix = ((1.0 - mask[i]) * self.strength).clamp(0.0, 1.0);
+            result[i] = (self.tint[i] * mix + lit * (1.0 - mix)).clamp(0.0, 1.0);
+        }
+        result
+    }
+}
+
 impl TexEnv {
+    /// Only the stage-three RGB buffer write can feed the last stage.
+    /// Check all active sources, operands, scales and intervening stages.
+    pub(crate) fn masked_layer(&self) -> Option<MaskedLayer> {
+        use Source::*;
+        let [base, light, _, _, mask, mix] = &self.stages;
+        let keeps_alpha = |s: &Stage| s.alpha_op == Operation::Replace && s.alpha_sources[0] == Previous
+            && s.alpha_operands[0] == 0 && s.alpha_scale == 1.0;
+        if self.passthrough[2] && self.passthrough[3] && self.update_color[3]
+            && base.color_op == Operation::Modulate && base.alpha_op == Operation::Modulate
+            && base.color_sources[..2] == [PrimaryColor, Texture(1)]
+            && base.alpha_sources[..2] == [PrimaryColor, Texture(1)]
+            && base.color_operands[..2] == [0, 0] && base.alpha_operands[..2] == [0, 0]
+            && base.color_scale == 1.0 && base.alpha_scale == 1.0
+            && light.color_op == Operation::Modulate && keeps_alpha(light)
+            && light.color_sources[..2] == [Previous, Texture(2)] && light.color_operands[..2] == [0, 0]
+            && mask.color_op == Operation::Modulate && keeps_alpha(mask)
+            && mask.color_sources[..2] == [Texture(0), Constant] && mask.color_operands[..2] == [1, 2]
+            && mask.color_scale == 1.0
+            && mix.color_op == Operation::Lerp && keeps_alpha(mix)
+            && mix.color_sources == [Constant, PreviousBuffer, Previous] && mix.color_operands == [0; 3]
+            && mix.color_scale == 1.0
+        {
+            Some(MaskedLayer { strength: mask.constant[3], tint: mix.constant, light_scale: light.color_scale })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn simple(&self) -> Option<Simple> {
+        let s = &self.stages[0];
+        if !self.passthrough[1..].iter().all(|&pass| pass)
+            || s.color_scale != 1.0 || s.alpha_scale != 1.0 || s.color_op != s.alpha_op {
+            return None;
+        }
+        let plain = |i: usize, src| s.color_sources[i] == src && s.alpha_sources[i] == src
+            && s.color_operands[i] == 0 && s.alpha_operands[i] == 0;
+        match s.color_op {
+            Operation::Replace if plain(0, Source::PrimaryColor) => Some(Simple::Primary),
+            Operation::MultiplyAdd if plain(0, Source::Texture(0)) && plain(1, Source::PrimaryColor)
+                && plain(2, Source::Constant) => Some(Simple::Tint(s.constant)),
+            _ => None,
+        }
+    }
+
+
     pub fn read(registers: &[u32]) -> TexEnv {
         TexEnv::decode(&TexEnv::registers_read(registers))
     }
@@ -569,5 +653,72 @@ mod tests {
         let out = TexEnv::read(&registers).apply([0.0; 4], [[0.0; 4]; 4], None);
         assert_eq!(&out[..3], &[1.0, 0.0, 0.0]);
         assert_eq!(out[3], 1.0, "alpha must still be the buffer color's");
+    }
+}
+
+#[test]
+fn single_stage_shortcuts_match_general_combiner() {
+    let mut regs = vec![0u32; 0x300];
+    for base in STAGE_REGISTERS { regs[base] = 0x000F_000F; }
+    let b = STAGE_REGISTERS[0];
+    for (src, op) in [(0x0ee00ee0, 0), (0x0e030e03, 0x00080008)] {
+        regs[b] = src;
+        regs[b + 2] = op;
+        regs[b + 3] = 0x4500ff12;
+        let env = TexEnv::read(&regs);
+        let simple = env.simple().unwrap();
+        for i in 0..256 {
+            let x = i as f32 / 255.0;
+            let c = [x, 0.5, 0.0, 1.0 - x];
+            let t = [x, 0.25, 1.0 - x, 0.91];
+            assert_eq!(simple.shade(c, t), env.apply(c, [t; 4], None));
+        }
+        for (word, bit) in [(b, 1), (b, 65536), (b + 1, 1), (b + 1, 4096), (b + 4, 1), (STAGE_REGISTERS[5], 15)] {
+            regs[word] ^= bit;
+            assert!(TexEnv::read(&regs).simple().is_none());
+            regs[word] ^= bit;
+        }
+    }
+}
+
+#[test]
+fn masked_layer_requires_the_full_chain_and_keeps_the_buffer_delay() {
+    let mut regs = vec![0; 0x300];
+    for (base, row) in STAGE_REGISTERS.into_iter().zip([
+        [0x0e40_0e40, 0, 0x0001_0001, 0, 0],
+        [0x0e1f_0e5f, 0, 1, 0, 1],
+        [0x0eef_0eef, 0, 0, 0, 0],
+        [0x0eef_0eef, 0, 0, 0, 0],
+        [0x0eef_0ee3, 0x21, 1, 0x6600_0000, 0],
+        [0x0e3f_0fde, 0, 4, 0x6600_0000, 0],
+    ]) {
+        regs[base..base + 5].copy_from_slice(&row);
+    }
+    regs[REG_UPDATE_BUFFER] = 0x0805;
+    let mut seed = 1u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    for _ in 0..1024 {
+        regs[0xf3] = next();
+        regs[0xfb] = next();
+        regs[0xcc] = next() & 3;
+        regs[REG_UPDATE_BUFFER] = next() | 0x800;
+        let env = TexEnv::read(&regs);
+        let layer = env.masked_layer().unwrap();
+        let mut vector = || std::array::from_fn(|_| (next() as f32 / u32::MAX as f32) * 1.2 - 0.1);
+        let primary = vector();
+        let textures = std::array::from_fn(|_| vector());
+        assert_eq!(layer.shade(primary, textures), env.apply(primary, textures, None));
+    }
+    for (reg, bit) in [
+        (REG_UPDATE_BUFFER, 11), (0xc0, 0), (0xc1, 16), (0xc2, 16), (0xc4, 0),
+        (0xc8, 4), (0xc9, 12), (0xd0, 0), (0xda, 0), (0xf1, 4),
+        (0xf2, 0), (0xf4, 16), (0xf8, 4), (0xf9, 8), (0xfa, 0), (0xfc, 0),
+    ] {
+        regs[reg] ^= 1 << bit;
+        assert!(TexEnv::read(&regs).masked_layer().is_none(), "word {reg:x} bit {bit}");
+        regs[reg] ^= 1 << bit;
     }
 }

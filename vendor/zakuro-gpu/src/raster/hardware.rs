@@ -2395,8 +2395,13 @@ impl Hardware {
     /// draws at a multiple of the console's res, b4 anything's drawn, when the GPU can scale surfaces, and says the one it took
     pub fn set_scale(&mut self, scale: u32) -> u32 {
         if self.surfaces.is_empty() && self.blits {
-            // up to 8, and no more than keeps the biggest buffers (1024 pixels across) inside what the GPU makes
-            self.scale = scale.clamp(1, 8).min((self.max_image_size / 1024).max(1));
+            // Constrain supersampling before allocating any render targets.
+            // Preserve the normal 1–4 range. Only use higher scales when the
+            // device has space for both the surface pool and texture cache.
+            self.scale = allowed_scale(scale, self.max_image_size, self.replaced_budget);
+            if self.scale < scale {
+                log::warn!("Internal resolution capped at {}x (requested {}x)", self.scale, scale);
+            }
             self.prepare_depth_scaling();
         }
         self.scale
@@ -7476,4 +7481,23 @@ fn readback_keeps_later_writes_and_unmodified_fill_bytes() {
     assert_eq!(now, [8, 10, 3, 4, 10, 9, 10]);
     merge_readback(&mut now, &[11; 7], None, Some(4..7));
     assert_eq!(now, [11, 11, 11, 11, 10, 9, 10]);
+}
+
+fn allowed_scale(requested: u32, max_image: u32, budget: u64) -> u32 {
+    let limit = match budget >> 30 {
+        0 | 1 => 4,
+        2 => 6,
+        3 => 8,
+        _ => 9,
+    };
+    requested.clamp(1, limit).min((max_image / 1024).max(1))
+}
+
+#[test]
+fn supersampling_observes_heap_and_max_image_limits() {
+    assert_eq!(allowed_scale(9, 16384, 4 << 30), 9);
+    assert_eq!(allowed_scale(9, 8192, 4 << 30), 8);
+    assert_eq!(allowed_scale(9, 16384, 2 << 30), 6);
+    assert_eq!(allowed_scale(9, 16384, 512 << 20), 4);
+    assert_eq!(allowed_scale(2, 16384, 512 << 20), 2);
 }

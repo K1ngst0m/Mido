@@ -81,6 +81,8 @@ impl Playback {
     pub fn renderer(&mut self, gpu: bool) {
         crate::support::backend("guest-renderer", if gpu { "vulkan" } else { "software" });
         self.slow = (!gpu).then(slow::Slow::default);
+        println!("audio_queue prebuffer_samples={}", self.target());
+        crate::support::diagnostics::facts(&[("audio_initial_target", self.target() as u64)]);
     }
     /// SDL reports a device callback in output frames and a queued
     /// stream in input bytes. Both games budget in guest stereo frames.
@@ -101,9 +103,8 @@ impl Playback {
         let stream = device.open_device_stream(Some(&spec))?;
         stream.pause()?;
         println!(
-            "audio_driver={} source_hz={hz} prebuffer_samples={} callback_samples={}",
+            "audio_driver={} source_hz={hz} callback_samples={}",
             audio.current_audio_driver(),
-            self.target(),
             self.callback_frames
         );
         log::debug!("Playback stream input/output: {:?}", stream.get_format());
@@ -170,18 +171,18 @@ impl Playback {
         }
         let target = self.target();
         let accepted = if queued < MAX_BUFFER {
-            if self.slow.is_some() {
-                stream.prepare(if speed == 1. { samples } else { &[] })?;
-            }
-            let output = match &mut self.slow {
-                Some(slow) if speed == 1. => slow.adapt(samples, queued, Instant::now(), target),
-                Some(slow) => {
+            if let Some(slow) = &mut self.slow {
+                if speed == 1. {
+                    let output = slow.adapt(samples, queued, Instant::now(), target);
+                    let filled = stream.put_software(output, samples.len(), true)?;
+                    slow.observe(filled, samples.len());
+                } else {
                     slow.reset();
-                    samples
+                    stream.put_software(samples, samples.len(), false)?;
                 }
-                None => samples,
-            };
-            stream.put_data_i16(output.as_flattened())?;
+            } else {
+                stream.put_data_i16(samples.as_flattened())?;
+            }
             samples.len()
         } else {
             let first = self.discarded == 0;
@@ -191,7 +192,7 @@ impl Playback {
             }
             0
         };
-        if !self.playing && queued + (accepted as f32 / speed) as usize >= self.target() {
+        if !self.playing && queued + (accepted as f32 / speed) as usize >= target {
             stream.resume()?;
             self.playing = true;
         }
@@ -242,13 +243,8 @@ impl Playback {
     // the first callback is already due. Bound extra latency on devices
     // requesting unusually large blocks.
     pub fn target(&self) -> usize {
-        if self.slow.is_some() {
-            // The demand callback already bridges long software draws.
-            // Keep only two periods of playable audio ahead of the picture.
-            return self
-                .callback_frames
-                .saturating_mul(2)
-                .clamp((AUDIO_SAMPLE_RATE * 0.040) as usize, PREBUFFER);
+        if let Some(slow) = &self.slow {
+            return slow.target(self.callback_frames);
         }
         self.callback_frames
             .saturating_mul(3)
@@ -1111,11 +1107,11 @@ fn software_audio_latency_is_bounded_by_the_output_period() {
     let mut p = Playback::default();
     p.callback_frames = 658;
     p.renderer(false);
-    assert_eq!(p.target(), 1316);
+    assert_eq!(p.target(), 658 + (AUDIO_SAMPLE_RATE * 0.008) as usize);
     p.callback_frames = 2048;
     assert_eq!(p.target(), PREBUFFER);
     p.callback_frames = 32;
-    assert_eq!(p.target(), (AUDIO_SAMPLE_RATE * 0.040) as usize);
+    assert_eq!(p.target(), (AUDIO_SAMPLE_RATE * 0.025) as usize);
     p.renderer(true);
     assert_eq!(p.target(), PREBUFFER);
 }

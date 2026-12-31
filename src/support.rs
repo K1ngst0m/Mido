@@ -26,7 +26,7 @@ fn recovery(report: &str) -> Option<Renderer> {
                 next = Some(Renderer::Upload);
                 vulnerable = true;
             }
-            "renderer=Upload" => {
+            "renderer=Upload" | "SDL upload" => {
                 next = Some(Renderer::Software);
                 vulnerable = true;
             }
@@ -34,9 +34,10 @@ fn recovery(report: &str) -> Option<Renderer> {
             "startup complete" | "opening complete" => vulnerable = false,
             "opening after name" => vulnerable = true,
             "finished" | "interrupted" => return None,
-            "failed: GPU device lost" | "failed: Vulkan error" | "failed: GPU allocation" => {
-                return next
-            }
+            "failed: SDL texture unavailable"
+            | "failed: GPU device lost"
+            | "failed: Vulkan error"
+            | "failed: GPU allocation" => return next,
             s if s.starts_with("failed:") => return None,
             _ => {}
         }
@@ -201,11 +202,56 @@ pub fn backend(kind: &'static str, name: &str) {
         append(&format!("{kind}={name}"), false)
     }
 }
+// SDL may report the lost device as an unusable texture on the following
+// upload. Only classify specific backend errors, not ordinary missing assets.
+pub(crate) fn display_failure(error: &str) -> Option<&'static str> {
+    let error = error.to_ascii_lowercase();
+    if error.contains("vk_error_device_lost")
+        || error.contains("device has been lost")
+        || error.contains("gpu device lost")
+    {
+        Some("GPU device lost")
+    } else if error.contains("texture is not currently available") {
+        Some("SDL texture unavailable")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn display_faults_follow_the_actual_presenter_on_relaunch() {
+    let header = "IV interactive=true\nrenderer=Shared\n";
+    for (error, reason) in [
+        (
+            "SDL error: Texture is not currently available",
+            "SDL texture unavailable",
+        ),
+        (
+            "could not submit, The logical device has been lost",
+            "GPU device lost",
+        ),
+        ("GPU device lost", "GPU device lost"),
+    ] {
+        assert_eq!(diagnosis(error), reason);
+        for (display, next) in [
+            ("first tick", Some(Renderer::Upload)),
+            ("SDL upload", Some(Renderer::Software)),
+            ("renderer=Upload", Some(Renderer::Software)),
+            ("renderer=Software", None),
+        ] {
+            let report = format!("{header}{display}\nstartup complete\nfailed: {reason}");
+            assert_eq!(recovery(&report), next);
+        }
+    }
+}
+
 fn diagnosis(error: &str) -> &'static str {
+    if let Some(reason) = display_failure(error) {
+        return reason;
+    }
     let e = error.to_ascii_lowercase();
     for (token, reason) in [
         ("device_lost", "GPU device lost"),
-        ("device has been lost", "GPU device lost"),
         ("out_of_device_memory", "GPU allocation"),
         ("out of memory", "out of memory"),
         ("permission denied", "permission denied"),

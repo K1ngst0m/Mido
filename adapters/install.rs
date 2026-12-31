@@ -73,6 +73,9 @@ pub(crate) struct Translation {
     pub mirror: Option<(&'static str, u64)>,
     pub code: &'static str,
     pub resources: &'static str,
+    /// A separate generation lets an existing text-only installation remain
+    /// usable until the complete mirror has passed verification and activation.
+    pub movie_tree: Option<&'static str>,
 }
 impl Translation {
     pub(super) fn manifest(&self) -> String {
@@ -87,6 +90,20 @@ impl Translation {
         )
     }
 }
+pub(super) fn installed_translation(
+    directory: &str,
+) -> Option<(&'static Translation, &'static str)> {
+    TRANSLATIONS.iter().find_map(|t| {
+        if directory == t.archive {
+            Some((t, t.resources))
+        } else {
+            t.movie_tree
+                .filter(|&key| key == directory)
+                .map(|key| (t, key))
+        }
+    })
+}
+
 pub(super) fn translation(digest: &str) -> Option<&'static Translation> {
     TRANSLATIONS.iter().find(|x| x.archive == digest)
 }
@@ -129,12 +146,13 @@ fn unpack(file: fs::File, dest: &Path, digest: &str) -> Result<PathBuf> {
     {
         return Err(UNKNOWN_BUILD.into());
     }
-    let mirror = translation(digest).and_then(|t| t.mirror);
+    let release = translation(digest);
+    let mirror = release.and_then(|t| t.mirror);
     let mut remaining = 512u64 << 20;
     let mut manifest = None;
     let mut names = BTreeSet::new();
     // Select the mirror from the central directory. Do not open unrelated
-    // executable, movie, DLC or second-platform entries in a multi-layout ZIP.
+    // executable, DLC or second-platform entries in a multi-layout ZIP.
     let entries = archive
         .file_names()
         .map(|name| name.map(|s| s.into_owned()))
@@ -145,10 +163,15 @@ fn unpack(file: fs::File, dest: &Path, digest: &str) -> Result<PathBuf> {
             let Some(target) = name.strip_prefix(root) else {
                 continue;
             };
-            if !matches!(
-                target.rsplit('.').next(),
-                Some("mbm" | "mbm2" | "bcfnt" | "stex" | "cmp" | "tbb")
-            ) {
+            let movie = release.is_some_and(|t| t.movie_tree.is_some())
+                && target.starts_with("moflex/")
+                && target.ends_with(".moflex");
+            if !movie
+                && !matches!(
+                    target.rsplit('.').next(),
+                    Some("mbm" | "mbm2" | "bcfnt" | "stex" | "cmp" | "tbb")
+                )
+            {
                 continue;
             }
             format!("romfs/{target}")
@@ -202,7 +225,7 @@ fn unpack(file: fs::File, dest: &Path, digest: &str) -> Result<PathBuf> {
                 tree.update([0]);
                 tree.update(Sha256::digest(fs::read(dest.join(source))?));
             }
-            if format!("{:x}", tree.finalize()) != t.resources {
+            if format!("{:x}", tree.finalize()) != t.movie_tree.unwrap_or(t.resources) {
                 return Err("Unexpected translation resources".into());
             }
             fs::write(dest.join("mod.toml"), manifest)?;
@@ -347,10 +370,14 @@ impl<'a> Update<'a> {
         if file.metadata()?.len() > 512 << 20 && translation(&directory).is_none() {
             return Err(UNKNOWN_BUILD.into());
         }
-        let target = packages.join(&directory);
         file.rewind()?;
         let tmp = mido::mods::transaction::Staging::new(&packages)?;
         let content = unpack(file, tmp.path(), &directory)?;
+        let directory = translation(&directory)
+            .and_then(|t| t.movie_tree)
+            .map(str::to_owned)
+            .unwrap_or(directory);
+        let target = packages.join(&directory);
         let manifest: Manifest = toml::from_str(&fs::read_to_string(content.join("mod.toml"))?)?;
         check_manifest(&manifest)?;
         if self.manual.contains(&manifest.id) {
