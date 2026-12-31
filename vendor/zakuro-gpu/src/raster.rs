@@ -1507,6 +1507,8 @@ pub struct Resources {
     pub light_tables: Tables,
     pub proctex_tables: crate::proctex::Tables,
     pub fog_table: crate::fog::Table,
+    /// the buffer the last draw with fog went to, and the fog's color, for Gpu::fog_backdrop
+    pub(crate) fogged: Option<(u32, ColorFormat, [u8; 3])>,
     /// boxed, a draw takes it for itself and puts it back, that moved a KB each way
     scratch: Option<Box<Scratch>>,
     /// the bytes of the last memory fill, the next one's buffer
@@ -1540,6 +1542,7 @@ impl Resources {
     /// memory having been put back like a save state had it
     pub(crate) fn forget(&mut self) {
         self.textures.forget();
+        self.fogged = None;
         self.tex_env = Default::default();
         self.lighting = Default::default();
         #[cfg(feature = "vulkan")]
@@ -3243,6 +3246,9 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 hardware.recognise(memory, &texture, bound);
             }
         }
+    }
+    if let Some(color) = crate::fog::color(registers) {
+        resources.fogged = Some((target_addr, target_format, color));
     }
     let tex_env = resources.tex_env.read(registers);
     // the lighting only matters to a draw whose combiners read it

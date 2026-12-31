@@ -210,6 +210,9 @@ pub struct Gpu {
     pub immediate_transform: Option<(f32, ImmediateTransform)>,
     /// Series-wide sprite fit after the game has observed the guest quad.
     pub sprite_transform: Option<(f32, ImmediateTransform)>,
+    /// Clears the scene to the color of its own fog instead of black, this much of it from 0 to 1,
+    /// for a room whose model leaves a hole.
+    pub fog_backdrop: f32,
     /// external registers, 0x1EF00000 up, indexed by word
     pub external: Box<[u32]>,
     /// PICA internal registers, written by command lists
@@ -279,6 +282,7 @@ impl Gpu {
             immediate_transform: None,
             quad_midpoint: None,
             sprite_transform: None,
+            fog_backdrop: 0.0,
             pending_jump: None,
             framebuffers: [FramebufferConfig::default(); 2],
             command_lists: 0,
@@ -397,7 +401,15 @@ impl Gpu {
             }
         }
 
-        let bytes = value.to_le_bytes();
+        let bytes = match self.resources.fogged {
+            Some((target, format, [r, g, b])) if self.fog_backdrop > 0.0 && value == 0 && target == address => {
+                let mut bytes = [0; 4];
+                let [r, g, b] = [r, g, b].map(|c| (c as f32 * self.fog_backdrop).round() as u8);
+                format.encode([r, g, b, 0], &mut bytes);
+                bytes
+            }
+            _ => value.to_le_bytes(),
+        };
         let pattern = &bytes[..if matches!(width, 2 | 3) { width as usize } else { 4 }];
         log::debug!(
             "memory fill: 0x{start:08X}..0x{end:08X} with 0x{value:08X} ({width}-byte pattern)"
@@ -2195,6 +2207,25 @@ mod tests {
             Gpu::new().memory_fill(&mut whole, 0x100, 0x100 + 101, 0x4433_2211, width);
             assert_eq!(whole.0, expected, "{width} bytes in place");
         }
+    }
+
+    /// a black clear takes the fog's color only where the fog was drawn, and only when asked to
+    #[test]
+    fn a_scene_clears_to_its_own_fog() {
+        let clear = |share, start, value| {
+            let mut gpu = Gpu::new();
+            gpu.fog_backdrop = share;
+            gpu.resources.fogged = Some((0x100, ColorFormat::Rgb565, [16, 24, 32]));
+            let mut memory = FlatMemory(vec![0xEE; 0x200]);
+            gpu.memory_fill(&mut memory, start, start + 4, value, 2);
+            memory.0[start as usize..start as usize + 4].to_vec()
+        };
+        let mut fog = [0; 2];
+        ColorFormat::Rgb565.encode([8, 12, 16, 0], &mut fog);
+        assert_eq!(clear(0.5, 0x100, 0), fog.repeat(2));
+        assert_eq!(clear(0.0, 0x100, 0), [0; 4], "off");
+        assert_eq!(clear(0.5, 0x180, 0), [0; 4], "another buffer");
+        assert_eq!(clear(0.5, 0x100, 0x1111), [0x11; 4], "not a black clear");
     }
 
     /// float uniforms sent in a burst, to one data register or along all of them, land like the words do one at a time
