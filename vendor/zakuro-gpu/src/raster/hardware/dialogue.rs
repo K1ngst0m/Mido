@@ -22,6 +22,11 @@ pub(crate) struct Layout {
 // pixel, which looks notched around the finer HD lettering.
 const OUTLINE: f32 = 0.65;
 
+// How far right and down the shadow of a highlighted letter falls. The game
+// draws it twice, one and two pixels right and two down, which looks like
+// stray copies of the finer lettering.
+const SHADOW: (f32, f32) = (1., 1.2);
+
 // Distances in guest pixels. The upper LCD is rotated, so vertical
 // alignment changes the viewport's X axis, and tracking changes Y.
 #[derive(Clone, Copy, Debug, Default)]
@@ -297,6 +302,14 @@ impl Layout {
     // How far left and up to move a copy to thin an outline. The first copy
     // of a letter is the outline's left side, the middle is a pixel right of it.
     fn thin(&self, p: &Pen) -> (f32, f32) {
+        // The shadow is drawn before its letter, so it is known by where the
+        // outline starts, two pixels up and two or three left.
+        let (cell, x, line) = p.spot();
+        for right in [1, 2] {
+            if self.outlined.contains(&(cell, x - right - 1, line - 2)) {
+                return (right as f32 - SHADOW.0, 2. - SHADOW.1);
+            }
+        }
         match self.first_copy(p) {
             Some(first) if self.outlined.contains(&first.spot()) => (
                 (p.x - first.x - 1.) * (1. - OUTLINE),
@@ -687,6 +700,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn both_shadows_of_a_highlighted_letter_fall_on_one_place() {
+        let mut layout = Layout::default();
+        let copies = [
+            (1., 2.),
+            (2., 2.),
+            (-1., 0.),
+            (1., 0.),
+            (0., -1.),
+            (0., 1.),
+            (0., 0.),
+        ];
+        let at = |dx: f32, dy: f32| Pen {
+            line: 190. + dy,
+            ..glyph(b'a', 50. + dx)
+        };
+        for _ in 0..2 {
+            layout.begin_list();
+            for (dx, dy) in copies {
+                assert_eq!(layout.place(at(dx, dy)), 0.);
+            }
+        }
+        for (dx, dy) in &copies[..2] {
+            let (left, up) = layout.thin(&at(*dx, *dy));
+            assert!((dx - left - SHADOW.0).abs() < 0.001);
+            assert!((dy - up - SHADOW.1).abs() < 0.001);
+        }
+        assert_eq!(layout.thin(&at(0., 0.)), (0., 0.));
+        // The line below is no shadow.
+        assert_eq!(layout.thin(&at(1., 16.)), (0., 0.));
     }
 
     #[test]

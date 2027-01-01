@@ -80,6 +80,41 @@ pub(crate) struct Sprites {
     // This frame's textures, by address, size and format: a picture drawn by
     // many sprites is only read once.
     hashes: HashMap<[u32; 4], u64>,
+    /// Sprites the upper screen goes without.
+    pub(crate) omitted: &'static [Omission],
+    drawing: Backdrop,
+    // By the address each picture was sent to.
+    sent: Vec<(u32, Backdrop)>,
+}
+
+/// What an upper screen picture has behind a menu.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Backdrop {
+    /// The scene is a picture the title froze.
+    pub frozen: bool,
+    /// Squares and shades laid over it.
+    pub tiles: u8,
+    /// Someone stands on the page, as large as the screen is high.
+    pub figure: bool,
+}
+
+/// Sprites of one picture to leave out of the upper screen.
+#[derive(Debug, PartialEq)]
+pub struct Omission {
+    /// The FNV-1a hash of its data.
+    pub picture: u64,
+    /// Only the sprites that lie within these rows of the screen, from 0 at
+    /// the top to 240.
+    pub rows: [f32; 2],
+}
+
+fn upper(r: &[u32]) -> bool {
+    let size = r[REG_FRAMEBUFFER_DIMENSIONS];
+    ((size >> 12) & 0x3FF) + 1 == 400
+}
+
+fn fnv(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 fn lower(r: &[u32]) -> bool {
@@ -93,7 +128,10 @@ impl Sprites {
     }
 
     pub(crate) fn reset(&mut self) {
-        *self = Self::new(self.rules);
+        *self = Self {
+            omitted: self.omitted,
+            ..Self::new(self.rules)
+        };
     }
 
     /// Called for every draw: the lower screen's frame is over once drawing
@@ -107,6 +145,85 @@ impl Sprites {
             self.portraits = std::mem::take(&mut self.placing);
             self.hashes.clear();
         }
+    }
+
+    /// Looks at a sprite draw of the upper screen.
+    pub(crate) fn behind(&mut self, r: &[u32], vertices: &[[[f32; 4]; 16]]) {
+        if vertices.len() != 4 || !upper(r) || r[REG_TEXTURE_CONFIG] & 1 == 0 {
+            return;
+        }
+        match ((r[0x82] >> 16) & 0x7FF, r[0x82] & 0x7FF, r[0x8E] & 0xF) {
+            (256, 256, 3) => self.drawing.frozen = true,
+            (256, 64, 5) => self.drawing.tiles = self.drawing.tiles.saturating_add(1),
+            // Cut into tiles, all at a depth of their own. Small signs share it.
+            (256, 256, 13) => {
+                let [first, last] = [vertices[0][0], vertices[3][0]];
+                self.drawing.figure |= first[2] == 125. / 256. && last[0] - first[0] > 16.;
+            }
+            _ => (),
+        }
+    }
+
+    /// Called for every draw of a mesh. The scene itself, over the frozen one:
+    /// a title may draw both for a frame. Over squares it is only a figure on
+    /// a page.
+    pub(crate) fn mesh(&mut self, r: &[u32]) {
+        if self.drawing.tiles == 0 && upper(r) {
+            self.drawing.frozen = false;
+        }
+    }
+
+    /// The picture drawn last goes to `address`.
+    pub(crate) fn send(&mut self, address: u32) {
+        let drawn = std::mem::take(&mut self.drawing);
+        match self.sent.iter_mut().find(|(at, _)| *at == address) {
+            Some((_, sent)) => *sent = drawn,
+            None => {
+                if self.sent.len() >= 16 {
+                    self.sent.clear();
+                }
+                self.sent.push((address, drawn));
+            }
+        }
+    }
+
+    pub(crate) fn sent_to(&self, address: u32) -> Backdrop {
+        let found = self.sent.iter().find(|(at, _)| *at == address);
+        found.map_or_else(Backdrop::default, |(_, sent)| *sent)
+    }
+
+    /// Whether a sprite draw is of a picture the upper screen goes without.
+    pub(crate) fn omits<M: GpuMemory>(
+        &mut self,
+        r: &[u32],
+        memory: &mut M,
+        vertex_shader: &crate::shader::ShaderUnit,
+        vertices: &[[[f32; 4]; 16]],
+    ) -> bool {
+        if self.omitted.is_empty() || vertices.len() != 4 || !upper(r) {
+            return false;
+        }
+        let (width, height) = ((r[0x82] >> 16) & 0x7FF, r[0x82] & 0x7FF);
+        if !(8..=512).contains(&width) || !(8..=512).contains(&height) {
+            return false;
+        }
+        let key = [r[0x85], width, height, r[0x8E] & 0xF];
+        let hash = *self.hashes.entry(key).or_insert_with(|| {
+            let format = TextureFormat::from_raw(key[3]);
+            let mut data = vec![0; (width * height * format.bits_per_pixel() / 8) as usize];
+            let at = memory.translate(key[0] << 3);
+            memory.read(at, &mut data);
+            fnv(&data)
+        });
+        let Some(omission) = self.omitted.iter().find(|o| o.picture == hash) else {
+            return false;
+        };
+        let [top, bottom] = omission.rows;
+        // This screen lies on its side as well.
+        crate::raster::shade_sprite(r, vertex_shader, vertices).iter().all(|(clip, ..)| {
+            let w = if clip[3] == 0. { 1. } else { clip[3] };
+            (top..=bottom).contains(&(120. - 120. * clip[0] / w))
+        })
     }
 
     /// Looks at a sprite draw of the lower screen before it's rasterized.
@@ -170,9 +287,7 @@ impl Sprites {
             Some(&hash) => hash,
             None => {
                 data = read(memory);
-                let hash = data.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
-                    (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-                });
+                let hash = fnv(&data);
                 self.hashes.insert(key, hash);
                 hash
             }
@@ -234,5 +349,50 @@ impl Sprites {
             additive: (r[REG_BLEND_FUNC] >> 20) & 0xF == 1,
             number: !unit,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scene_is_frozen_until_it_is_drawn_again() {
+        let quad = |width: u32, height: u32, format| {
+            let mut r = vec![0; 0x300];
+            r[REG_FRAMEBUFFER_DIMENSIONS] = 480 | 399 << 12;
+            r[REG_TEXTURE_CONFIG] = 1;
+            (r[0x82], r[0x8E]) = (width << 16 | height, format);
+            r
+        };
+        let (photo, tile) = (quad(256, 256, 3), quad(256, 64, 5));
+        let mut s = Sprites::default();
+        let sprite = |z: f32, wide: f32| {
+            let mut v = [[[0f32; 4]; 16]; 4];
+            v[0][0] = [200., 20., z, 1.];
+            v[3][0] = [200. + wide, 60., z, 1.];
+            v
+        };
+        let plain = sprite(0.25, 64.);
+        // A figure on a page stands before the frozen scene.
+        s.behind(&photo, &plain);
+        s.behind(&tile, &plain);
+        s.behind(&tile, &plain);
+        s.mesh(&photo);
+        s.send(1);
+        assert_eq!(s.sent_to(1), Backdrop { frozen: true, tiles: 2, figure: false });
+        // The scene covers it, on a screen of its own.
+        s.behind(&photo, &plain);
+        s.mesh(&photo);
+        s.send(2);
+        assert_eq!(s.sent_to(2), Backdrop::default());
+        assert!(s.sent_to(1).frozen && !s.sent_to(3).frozen);
+        // Neither the plates of a page nor small signs are someone.
+        let piece = quad(256, 256, 13);
+        for (z, wide, someone) in [(0.25, 64., false), (125. / 256., 7., false), (125. / 256., 64., true)] {
+            s.behind(&piece, &sprite(z, wide));
+            s.send(4);
+            assert_eq!(s.sent_to(4).figure, someone);
+        }
     }
 }
