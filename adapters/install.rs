@@ -104,6 +104,12 @@ pub(super) fn installed_translation(
     })
 }
 
+// The picker hashes the source ZIP. A translation with movies installs
+// to a separate generation so the text-only installation can roll back.
+pub(super) fn package_directory(digest: &str) -> &str {
+    translation(digest).and_then(|t| t.movie_tree).unwrap_or(digest)
+}
+
 pub(super) fn translation(digest: &str) -> Option<&'static Translation> {
     TRANSLATIONS.iter().find(|x| x.archive == digest)
 }
@@ -373,10 +379,7 @@ impl<'a> Update<'a> {
         file.rewind()?;
         let tmp = mido::mods::transaction::Staging::new(&packages)?;
         let content = unpack(file, tmp.path(), &directory)?;
-        let directory = translation(&directory)
-            .and_then(|t| t.movie_tree)
-            .map(str::to_owned)
-            .unwrap_or(directory);
+        let directory = package_directory(&directory).to_owned();
         let target = packages.join(&directory);
         let manifest: Manifest = toml::from_str(&fs::read_to_string(content.join("mod.toml"))?)?;
         check_manifest(&manifest)?;

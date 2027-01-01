@@ -38,7 +38,7 @@ impl Source {
 
     fn matches(&self, digest: &str) -> bool {
         match self {
-            Self::Zip(_, expected) => digest == expected,
+            Self::Zip(_, expected) => digest == install::package_directory(expected),
             Self::Included(_) => true,
         }
     }
