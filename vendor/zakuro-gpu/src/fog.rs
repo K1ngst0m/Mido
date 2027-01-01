@@ -14,6 +14,12 @@ pub const ENTRIES: usize = 128;
 /// the mode that mixes the fog in, the other one (7) is gas
 const MODE_FOG: u32 = 5;
 
+/// the color of a draw's fog, when its mode mixes it in
+pub fn color(registers: &[u32]) -> Option<[u8; 3]> {
+    let [r, g, b, _] = registers[REG_COLOR].to_le_bytes();
+    (registers[REG_MODE] & 7 == MODE_FOG).then_some([r, g, b])
+}
+
 /// the table, each entry the fog's factor at it and the step to the next
 pub struct Table {
     entries: Box<[[f32; 2]; ENTRIES]>,
