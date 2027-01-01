@@ -254,6 +254,10 @@ For Dagda, Masakado and Demonica, software playback now submits only the source 
 
 Dagda, Masakado and Demonica fall back to the [CPU rasterizer](vendor/zakuro-gpu/src/raster.rs) on a software guest device. Single-stage [texture combiners](vendor/zakuro-gpu/src/tev.rs) can use the vertex color or tint texture zero. The RGB565 sprite path requires full color writes, source-over or additive source-alpha blending, no depth, stencil, fog or projection and no mip levels beyond the base image. The full-mask copy blend skips destination reads. A separate diffuse and light-map combiner requires a matching inverted mask, delayed buffer update, scales and alpha chain. Texture filtering computes the four channels together. Large draws check triangle spans before fetching vertices for a row. Other stages and blends retain the general path. Check texture seams, fractional alpha and a depth-tested draw, then compare a software replay against its own baseline, including scene transitions, source PCM, saved files and SDL output timing.
 
+### Controller artwork
+
+Dagda uses [Gpu::set_texture_overrides](vendor/zakuro-gpu/src/lib.rs) for the confirm badges in field signs. A matching single-level source takes precedence over a texture pack while a different button is displayed. Match the entire tiled image and format, then check controller changes, address reuse and a return to the original artwork. Masakado and Demonica do not register overrides.
+
 ### Code options and movie mirrors
 
 [Managed profiles](adapters/framework.rs) check staged code images against the game adapter before activation. Masakado also calls Selection::verify_effects before committing a new visual setting. Dagda has no extra restrictions. Check both UDE archive formats, the stock image and an unknown patch.

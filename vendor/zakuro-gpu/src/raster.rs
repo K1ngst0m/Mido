@@ -1633,6 +1633,7 @@ impl Scratch {
 /// decoding a texel for every sample (four of them when filtering) costs way more than looking one up
 #[derive(Default)]
 pub struct TextureCache {
+    overrides: Vec<TextureOverride>,
     /// by addr, format and size, hashed by a multiply instead of SipHash, since each draw looks its textures up
     entries: zakuro_common::hash::IntMap<TextureKey, Decoded>,
     texels: usize,
@@ -1656,7 +1657,17 @@ type TextureKey = (u32, TextureFormat, u32, u32, u32);
 /// a texture's texels, and the texture pack's picture replacing it
 type Found = (Arc<[[u8; 4]]>, Option<Arc<crate::pack::Material>>);
 
+/// A host-only image keyed by the complete original, tiled texture.
+pub struct TextureOverride {
+    pub format: TextureFormat,
+    pub width: u32,
+    pub height: u32,
+    pub source: Vec<u8>,
+    pub rgba: Arc<[[u8; 4]]>,
+}
+
 struct Decoded {
+    overridden: bool,
     layer: u8,
     /// The original bytes allow both exact comparisons and partial tile updates.
     bytes: Vec<u8>,
@@ -1672,6 +1683,17 @@ struct Decoded {
 const CACHED_TEXELS: usize = 64 * 1024 * 1024;
 
 impl TextureCache {
+    pub(crate) fn set_overrides(&mut self, images: Vec<TextureOverride>) {
+        self.entries.retain(|&(_, fmt, w, h, _), d| {
+            if d.overridden || images.iter().any(|i| (i.format, i.width, i.height) == (fmt, w, h) && i.source == d.bytes) {
+                self.texels -= d.texels.len();
+                return false;
+            }
+            true
+        });
+        self.overrides = images;
+    }
+
     #[cfg(feature = "vulkan")]
     pub(crate) fn set_layers(&mut self, layers: std::collections::HashMap<u64, u8>) {
         self.entries.clear();
@@ -1760,6 +1782,10 @@ impl TextureCache {
                 })
                 .unwrap_or(0)
         };
+        let image = self.overrides.iter().find(|i| {
+            levels == 1 && (i.format, i.width, i.height) == (format, width, height)
+                && i.rgba.len() == (width * height) as usize && i.source == data
+        });
         let checked = (self.list, self.writes);
         if let Some(decoded) = self.entries.get_mut(&key) {
             // These bytes are already resident for incremental atlas updates.
@@ -1768,7 +1794,7 @@ impl TextureCache {
                 decoded.checked = checked;
                 return (decoded.texels.clone(), decoded.replacement.clone());
             }
-            if decoded.bytes.len() == data.len() && width % 8 == 0 && height % 8 == 0 {
+            if image.is_none() && !decoded.overridden && decoded.bytes.len() == data.len() && width % 8 == 0 && height % 8 == 0 {
                 // a title changing a few sprites of an atlas rewrites a handful of its 8x8 tiles,
                 // only those get decoded again, into a copy, since the old texels may still be uploading
                 let texels = Arc::make_mut(&mut decoded.texels);
@@ -1796,8 +1822,15 @@ impl TextureCache {
             self.texels = 0;
         }
         let replacement = picture_for(self.pack.as_deref(), data, &texels, key, &mut self.rows);
+        let layer = layer(&texels);
+        // Never incrementally decode into edited pixels when an address is reused.
+        let (texels, replacement) = match image {
+            Some(i) => (i.rgba.clone(), None),
+            None => (texels, replacement),
+        };
         let decoded = Decoded {
-            layer: layer(&texels),
+            overridden: image.is_some(),
+            layer,
             bytes: data.to_vec(),
             texels: texels.clone(),
             checked,
@@ -4340,6 +4373,27 @@ mod tests {
             }
             assert_eq!(levels, [true; 2], "{format:?} changed nothing in a size");
         }
+    }
+
+    #[test]
+    fn host_image_follows_source_bytes_and_releases_on_rebind() {
+        let mut cache = TextureCache::default();
+        let key = (0x1000, TextureFormat::Rgba8, 16, 8, 1);
+        let raw = [17; 512];
+        let first = cache.decoded(key, &raw).0;
+        cache.set_overrides(vec![TextureOverride {
+            format: key.1, width: 16, height: 8,
+            source: raw.to_vec(), rgba: vec![[99; 4]; 128].into(),
+        }]);
+        let edited = cache.decoded(key, &raw).0;
+        assert_eq!(edited[15], [99; 4]);
+        let mut changed = raw;
+        changed[0] = 1;
+        assert_eq!(cache.decoded(key, &changed).0[15], first[15]);
+        assert_eq!(cache.decoded(key, &raw).0, edited);
+        cache.set_overrides(Vec::new());
+        assert_eq!(cache.decoded(key, &raw).0, first);
+        assert_eq!(cache.texels, 128);
     }
 
     #[test]

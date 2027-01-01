@@ -883,6 +883,11 @@ impl Gpu {
         drawn
     }
 
+    /// Change single-level host artwork without writing guest texture memory.
+    pub fn set_texture_overrides(&mut self, images: Vec<raster::TextureOverride>) {
+        self.resources.textures.set_overrides(images);
+    }
+
     /// Register the title's dialogue font grids before the first draw.
     /// Only a high-resolution replacement actually bound by Vulkan qualifies.
     pub fn set_dialogue_sheets(&mut self, sheets: &'static [pack::DialogueSheet]) {
