@@ -8,7 +8,7 @@ Game revisions reviewed on 2027-01-01 at their respective Mido pins. The last co
 
 | Game at review | Mido pin | Release tag and its Mido pin at review |
 |---|---|---|
-| [Dagda](https://github.com/K1ngst0m/Dagda/tree/f54b18318dc2657478894a142c2f29c607ee20e6) | `5d2e06b` | [v0.5.2](https://github.com/K1ngst0m/Dagda/tree/v0.5.2) · `5d2e06b` |
+| [Dagda](https://github.com/K1ngst0m/Dagda/tree/896fccddc25d76863c18c251acac7bc4efea5729) | `5d2e06b` | [v0.5.3](https://github.com/K1ngst0m/Dagda/tree/v0.5.3) · `5d2e06b` |
 | [Masakado](https://github.com/K1ngst0m/Masakado/tree/2851fef4ffc1c01984d624e753dfb2ebe25786fb) | `5121b01` | [v0.5.1](https://github.com/K1ngst0m/Masakado/tree/v0.5.1) · `5121b01` |
 | [Demonica](https://github.com/K1ngst0m/Demonica/tree/229e9a324aba0209ec4338fc52306e72a50c126e) | `5d9cad9` | [v0.1.4-preview](https://github.com/K1ngst0m/Demonica/tree/v0.1.4-preview) · `5d9cad9` |
 
@@ -173,23 +173,23 @@ These shared entry points serve the pinned ports. Validate each caller independe
 4. Use matching private recordings, baselines and save copies. Compare each game to itself. Test Redux and Classic separately. Keep assets, saves and local paths out of the guide. Follow [the verification rules](AGENTS.md) before changing behavior.
 
 [ma-ach]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/achievements.rs
-[da-ach]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/achievements.rs
-[da-assets]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/ui/assets.rs
-[da-desktop]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/desktop.rs
-[da-dlc]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/dlc.rs
-[da-engine]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/engine.rs
-[da-film]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/film.rs
-[da-import]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/saves/emulator.rs
-[da-launch]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/recomplauncher.json
-[da-main]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/main.rs
-[da-mesh]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/display.rs
-[da-mods]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/mods/mod.rs
-[da-package]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/scripts/package.py
-[da-prefs]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/preferences.rs
-[da-proj]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/projection.rs
-[da-setup]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/setup.rs
-[da-speed]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/desktop/speed.rs
-[da-textures]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/mods/textures.rs
+[da-ach]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/achievements.rs
+[da-assets]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/ui/assets.rs
+[da-desktop]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/desktop.rs
+[da-dlc]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/dlc.rs
+[da-engine]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/engine.rs
+[da-film]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/film.rs
+[da-import]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/saves/emulator.rs
+[da-launch]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/recomplauncher.json
+[da-main]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/main.rs
+[da-mesh]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/display.rs
+[da-mods]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/mods/mod.rs
+[da-package]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/scripts/package.py
+[da-prefs]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/preferences.rs
+[da-proj]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/projection.rs
+[da-setup]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/setup.rs
+[da-speed]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/desktop/speed.rs
+[da-textures]: https://github.com/K1ngst0m/Dagda/blob/896fccddc25d76863c18c251acac7bc4efea5729/src/mods/textures.rs
 [ma-addons]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/addons.rs
 [ma-art]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/iv_art.rs
 [ma-bind]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/desktop/bindings.rs
