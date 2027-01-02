@@ -9,7 +9,7 @@ Game revisions reviewed on 2027-01-01 at their respective Mido pins. The last co
 | Game at review | Mido pin | Release tag and its Mido pin at review |
 |---|---|---|
 | [Dagda](https://github.com/K1ngst0m/Dagda/tree/f54b18318dc2657478894a142c2f29c607ee20e6) | `5d2e06b` | [v0.5.2](https://github.com/K1ngst0m/Dagda/tree/v0.5.2) · `5d2e06b` |
-| [Masakado](https://github.com/K1ngst0m/Masakado/tree/4d23481cf2c95f7174b98b2835a487b518aa1f88) | `5121b01` | [v0.5.0](https://github.com/K1ngst0m/Masakado/tree/v0.5.0) · `5d9cad9` |
+| [Masakado](https://github.com/K1ngst0m/Masakado/tree/2851fef4ffc1c01984d624e753dfb2ebe25786fb) | `5121b01` | [v0.5.1](https://github.com/K1ngst0m/Masakado/tree/v0.5.1) · `5121b01` |
 | [Demonica](https://github.com/K1ngst0m/Demonica/tree/229e9a324aba0209ec4338fc52306e72a50c126e) | `5d9cad9` | [v0.1.4-preview](https://github.com/K1ngst0m/Demonica/tree/v0.1.4-preview) · `5d9cad9` |
 
 **Used** means a production path reaches the shared implementation, sometimes behind a setting or hardware check. **Part** means only the named subset is shared. **Local** means a distinct game implementation. **Open** means the pin has an entry point with no matching call found and a plausible use worth checking. **Pin** means that version lacks the capability. **Specific** means the format, platform or design has no established need here. **Tool** indicates test or developer support. These are source findings. A call site alone establishes neither performance nor a shipped default.
@@ -172,7 +172,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 3. Run `python3 scripts/check-features.py`. The [offline check](scripts/check-features.py) covers shared Rust modules, adapters, script files, vendored crates and local links. With the three named repositories under one directory, run `python3 scripts/check-features.py --games /path/to/checkouts` to check the referenced commits, source paths and current HEAD pins. Manual review still owns runtime gates and suitability.
 4. Use matching private recordings, baselines and save copies. Compare each game to itself. Test Redux and Classic separately. Keep assets, saves and local paths out of the guide. Follow [the verification rules](AGENTS.md) before changing behavior.
 
-[ma-ach]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/achievements.rs
+[ma-ach]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/achievements.rs
 [da-ach]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/achievements.rs
 [da-assets]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/ui/assets.rs
 [da-desktop]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/desktop.rs
@@ -190,23 +190,23 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [da-setup]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/setup.rs
 [da-speed]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/desktop/speed.rs
 [da-textures]: https://github.com/K1ngst0m/Dagda/blob/f54b18318dc2657478894a142c2f29c607ee20e6/src/mods/textures.rs
-[ma-addons]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/addons.rs
-[ma-art]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/iv_art.rs
-[ma-bind]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/desktop/bindings.rs
-[ma-desktop]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/desktop.rs
-[ma-engine]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/iv.rs
-[ma-history]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/saves/browser.rs
-[ma-launch]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/recomplauncher.json
-[ma-main]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/main.rs
-[ma-mods]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/mods.rs
-[ma-pacing]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/pacing.rs
-[ma-package]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/scripts/package.py
-[ma-packages]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/packages.rs
-[ma-presence]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/presence.rs
-[ma-proj]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/projection.rs
-[ma-saves]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/saves.rs
-[ma-settings]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/settings.rs
-[ma-setup]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/setup.rs
+[ma-addons]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/addons.rs
+[ma-art]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/iv_art.rs
+[ma-bind]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/desktop/bindings.rs
+[ma-desktop]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/desktop.rs
+[ma-engine]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/iv.rs
+[ma-history]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/saves/browser.rs
+[ma-launch]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/recomplauncher.json
+[ma-main]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/main.rs
+[ma-mods]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/mods.rs
+[ma-pacing]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/pacing.rs
+[ma-package]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/scripts/package.py
+[ma-packages]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/packages.rs
+[ma-presence]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/presence.rs
+[ma-proj]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/projection.rs
+[ma-saves]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/saves.rs
+[ma-settings]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/settings.rs
+[ma-setup]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/setup.rs
 [sj-art]: https://github.com/K1ngst0m/Demonica/blob/229e9a324aba0209ec4338fc52306e72a50c126e/src/ds/art.rs
 [sj-bind]: https://github.com/K1ngst0m/Demonica/blob/229e9a324aba0209ec4338fc52306e72a50c126e/src/desktop/bindings.rs
 [sj-boost]: https://github.com/K1ngst0m/Demonica/blob/229e9a324aba0209ec4338fc52306e72a50c126e/src/boost.rs
@@ -231,7 +231,7 @@ These shared entry points serve the pinned ports. Validate each caller independe
 [sj-subset]: https://github.com/K1ngst0m/Demonica/blob/229e9a324aba0209ec4338fc52306e72a50c126e/scripts/subset-menu.py
 [sj-texture-menu]: https://github.com/K1ngst0m/Demonica/blob/229e9a324aba0209ec4338fc52306e72a50c126e/src/desktop/menu/textures.rs
 [sj-unpack]: https://github.com/K1ngst0m/Demonica/blob/229e9a324aba0209ec4338fc52306e72a50c126e/src/compression.rs
-[ma-entry]: https://github.com/K1ngst0m/Masakado/blob/4d23481cf2c95f7174b98b2835a487b518aa1f88/src/ui/entry.rs
+[ma-entry]: https://github.com/K1ngst0m/Masakado/blob/2851fef4ffc1c01984d624e753dfb2ebe25786fb/src/ui/entry.rs
 
 ### IV and Apocalypse integration checks
 
